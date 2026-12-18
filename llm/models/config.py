@@ -77,8 +77,8 @@ class GPTConfig:
         """Returns a named architecture preset (`'small'` or `'gpt2'`).
 
         Args:
-            name: Preset identifier (`'small'` ~35.5M params, `'gpt2'` ~124M
-                params matching GPT-2 Small).
+            name: Preset identifier (`'small'` ~35.5M params, `'gpt2'` ~110.3M
+                params matching the GPT-2 Small backbone with a 32k vocab).
 
         Returns:
             Configured `GPTConfig` instance.

@@ -57,6 +57,42 @@ def _parse_args() -> argparse.Namespace:
         help="Total number of optimizer steps.",
     )
     parser.add_argument(
+        "--lr",
+        type=float,
+        default=3e-4,
+        help="Peak learning rate after warmup.",
+    )
+    parser.add_argument(
+        "--min-lr",
+        type=float,
+        default=3e-5,
+        help="Minimum learning rate at the end of cosine decay.",
+    )
+    parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=500,
+        help="Number of linear learning rate warmup steps.",
+    )
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=0.1,
+        help="Decoupled weight decay coefficient for AdamW.",
+    )
+    parser.add_argument(
+        "--grad-clip",
+        type=float,
+        default=1.0,
+        help="Maximum global L2 gradient norm (0.0 disables clipping).",
+    )
+    parser.add_argument(
+        "--log-interval",
+        type=int,
+        default=20,
+        help="Log training loss and throughput every N optimizer steps.",
+    )
+    parser.add_argument(
         "--eval-interval",
         type=int,
         default=250,
@@ -67,6 +103,12 @@ def _parse_args() -> argparse.Namespace:
         type=int,
         default=500,
         help="Save a checkpoint every N optimizer steps.",
+    )
+    parser.add_argument(
+        "--keep-checkpoints",
+        type=int,
+        default=None,
+        help="Optional max number of checkpoints to keep (default: keep all).",
     )
     parser.add_argument(
         "--num-workers",
@@ -118,9 +160,16 @@ def main() -> None:
     train_config = TrainConfig(
         batch_size=args.batch_size,
         gradient_accumulation_steps=args.grad_accum,
+        learning_rate=args.lr,
+        min_lr=args.min_lr,
+        warmup_steps=args.warmup_steps,
+        weight_decay=args.weight_decay,
+        grad_clip=args.grad_clip,
         max_steps=args.max_steps,
+        log_interval=args.log_interval,
         eval_interval=args.eval_interval,
         save_interval=args.save_interval,
+        keep_last_checkpoints=args.keep_checkpoints,
         checkpoint_dir=args.checkpoint_dir,
         device=args.device,
         dtype=args.dtype,

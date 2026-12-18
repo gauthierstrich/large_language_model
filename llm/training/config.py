@@ -28,6 +28,9 @@ class TrainConfig:
         min_lr: Minimum learning rate at the end of cosine decay.
         eval_interval: Evaluate validation loss every N optimizer steps.
         save_interval: Save a model checkpoint every N optimizer steps.
+        log_interval: Log step loss and throughput every N optimizer steps.
+        keep_last_checkpoints: Optional maximum number of checkpoints to retain
+            on disk (`None` keeps all checkpoints).
         checkpoint_dir: Directory where checkpoints are written.
         device: Target PyTorch device string (`'auto'`, `'cuda'`, `'mps'`,
             `'cpu'`). `'auto'` selects `cuda > mps > cpu`.
@@ -47,6 +50,8 @@ class TrainConfig:
     min_lr: float = 3e-5
     eval_interval: int = 250
     save_interval: int = 500
+    log_interval: int = 20
+    keep_last_checkpoints: int | None = None
     checkpoint_dir: Path = Path("checkpoints")
     device: str = "auto"
     dtype: str = "auto"
@@ -93,6 +98,18 @@ class TrainConfig:
         if self.save_interval <= 0:
             raise ValueError(
                 f"save_interval must be positive, got {self.save_interval}."
+            )
+        if self.log_interval <= 0:
+            raise ValueError(
+                f"log_interval must be positive, got {self.log_interval}."
+            )
+        if (
+            self.keep_last_checkpoints is not None
+            and self.keep_last_checkpoints <= 0
+        ):
+            raise ValueError(
+                "keep_last_checkpoints must be positive when set, "
+                f"got {self.keep_last_checkpoints}."
             )
         if self.dtype not in _VALID_DTYPES:
             raise ValueError(

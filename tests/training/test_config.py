@@ -28,6 +28,12 @@ class TrainConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             TrainConfig(warmup_steps=200, max_steps=100)
 
+    def test_invalid_log_interval_and_keep_checkpoints_raise(self) -> None:
+        with self.assertRaises(ValueError):
+            TrainConfig(log_interval=0)
+        with self.assertRaises(ValueError):
+            TrainConfig(keep_last_checkpoints=0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 import re
+import time
 
 import torch
 import torch.nn as nn
@@ -109,8 +111,17 @@ class Trainer:
         )
         self.raw_model = model.to(self.device)
         if compile_model and self.device.type == "cuda":
-            logger.info("Compiling model with torch.compile()...")
-            self.model: nn.Module = torch.compile(self.raw_model)  # type: ignore[assignment]
+            major, _ = torch.cuda.get_device_capability(self.device)
+            if major >= 8:
+                logger.info("Compiling model with torch.compile()...")
+                self.model: nn.Module = torch.compile(self.raw_model)  # type: ignore[assignment]
+            else:
+                logger.warning(
+                    "Skipping torch.compile() on GPU with compute capability "
+                    "%d.x (recommended for SM >= 8.0 such as L4/A100).",
+                    major,
+                )
+                self.model = self.raw_model
         else:
             self.model = self.raw_model
         self.train_loader = train_loader
@@ -170,6 +181,7 @@ class Trainer:
         ckpt_dir = Path(self.config.checkpoint_dir)
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         ckpt_path = ckpt_dir / f"ckpt_step_{step}.pt"
+        tmp_path = ckpt_dir / f".ckpt_step_{step}.pt.tmp"
 
         payload = {
             "model_state_dict": self.raw_model.state_dict(),
@@ -179,9 +191,28 @@ class Trainer:
             "train_config": self.config,
             "model_config": getattr(self.raw_model, "config", None),
         }
-        torch.save(payload, ckpt_path)
+        # Atomic write prevents corrupted checkpoints if Colab disconnects.
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, ckpt_path)
         logger.info("Saved checkpoint at step %d to %s.", step, ckpt_path)
+
+        if self.config.keep_last_checkpoints is not None:
+            self._prune_old_checkpoints(ckpt_dir, self.config.keep_last_checkpoints)
+
         return ckpt_path
+
+    @staticmethod
+    def _prune_old_checkpoints(ckpt_dir: Path, keep_last: int) -> None:
+        """Removes oldest checkpoints beyond `keep_last` in `ckpt_dir`."""
+        checkpoints: list[tuple[int, Path]] = []
+        for path in ckpt_dir.iterdir():
+            match = _CKPT_PATTERN.match(path.name)
+            if match and path.is_file():
+                checkpoints.append((int(match.group(1)), path))
+        checkpoints.sort(key=lambda item: item[0])
+        for _, old_path in checkpoints[:-keep_last]:
+            old_path.unlink(missing_ok=True)
+            logger.info("Pruned old checkpoint %s.", old_path)
 
     def load_checkpoint(self, checkpoint_path: Path | str) -> int:
         """Restores model, optimizer, and scaler state from a checkpoint.
@@ -224,11 +255,15 @@ class Trainer:
         train_iter = iter(self.train_loader)
         accum_steps = self.config.gradient_accumulation_steps
 
+        last_saved_step = -1
         for step in range(start_step, self.config.max_steps):
+            step_start = time.perf_counter()
             lr = get_lr(step, self.config)
             for param_group in self.optimizer.param_groups:
                 param_group["lr"] = lr
 
+            accum_loss = 0.0
+            tokens_this_step = 0
             for _ in range(accum_steps):
                 try:
                     x, y = next(train_iter)
@@ -236,6 +271,7 @@ class Trainer:
                     train_iter = iter(self.train_loader)
                     x, y = next(train_iter)
 
+                tokens_this_step += x.numel()
                 x = x.to(self.device, non_blocking=self.non_blocking)
                 y = y.to(self.device, non_blocking=self.non_blocking)
                 with torch.amp.autocast(
@@ -245,24 +281,41 @@ class Trainer:
                 ):
                     _, loss = self.model(x, y)
                     loss = loss / accum_steps
+                accum_loss += loss.item()
                 self.scaler.scale(loss).backward()
 
             if self.config.grad_clip > 0.0:
                 self.scaler.unscale_(self.optimizer)
                 torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(), self.config.grad_clip
+                    self.raw_model.parameters(), self.config.grad_clip
                 )
 
             self.scaler.step(self.optimizer)
             self.scaler.update()
             self.optimizer.zero_grad(set_to_none=True)
 
+            if step % self.config.log_interval == 0:
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                elapsed = max(time.perf_counter() - step_start, 1e-6)
+                tok_per_sec = tokens_this_step / elapsed
+                logger.info(
+                    "step %d/%d | loss %.4f | lr %.2e | %.0f ms/step | "
+                    "%.0f tok/s",
+                    step,
+                    self.config.max_steps,
+                    accum_loss,
+                    lr,
+                    elapsed * 1000.0,
+                    tok_per_sec,
+                )
+
             if step % self.config.eval_interval == 0:
                 metrics = self.evaluate()
                 train_loss = metrics.get("train", float("nan"))
                 val_loss = metrics.get("val", float("nan"))
                 logger.info(
-                    "step %d | train_loss %.4f | val_loss %.4f | lr %.2e",
+                    "eval step %d | train_loss %.4f | val_loss %.4f | lr %.2e",
                     step,
                     train_loss,
                     val_loss,
@@ -271,3 +324,16 @@ class Trainer:
 
             if step > 0 and step % self.config.save_interval == 0:
                 self.save_checkpoint(step)
+                last_saved_step = step
+
+        # Guarantee final evaluation and checkpoint at the end of training.
+        final_step = self.config.max_steps - 1
+        if start_step <= final_step and last_saved_step != final_step:
+            metrics = self.evaluate()
+            logger.info(
+                "final eval step %d | train_loss %.4f | val_loss %.4f",
+                final_step,
+                metrics.get("train", float("nan")),
+                metrics.get("val", float("nan")),
+            )
+            self.save_checkpoint(final_step)

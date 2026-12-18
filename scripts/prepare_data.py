@@ -45,7 +45,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--val-ratio",
         type=float,
-        default=0.1,
+        default=0.01,
         help="Fraction of tokens reserved for validation in (0.0, 1.0).",
     )
     parser.add_argument(

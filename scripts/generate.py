@@ -8,6 +8,7 @@ from pathlib import Path
 from tokenizers import Tokenizer
 import torch
 
+from llm.data.tokenizer import EOS_TOKEN
 from llm.models.config import GPTConfig
 from llm.models.gpt import GPT
 from llm.training.device import detect_best_device
@@ -90,7 +91,7 @@ def main() -> None:
     model.eval()
 
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
-    eos_id = tokenizer.token_to_id("<|eos|>")
+    eos_id = tokenizer.token_to_id(EOS_TOKEN)
 
     encoded = tokenizer.encode(args.prompt)
     if not encoded.ids:

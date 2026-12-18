@@ -7,6 +7,7 @@ import dataclasses
 import itertools
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Final
 
@@ -229,20 +230,36 @@ def split_token_bin(
     train_out_path.parent.mkdir(parents=True, exist_ok=True)
     val_out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Write validation split first in case train_out_path == source_bin_path.
-    val_tokens = np.array(data[split_idx:], dtype=dtype)
-    train_tokens = np.array(data[:split_idx], dtype=dtype)
+    # Stream chunks from memmap so multi-billion token splits stay low-RAM.
+    chunk_tokens = 16_000_000
+    with val_out_path.open("wb") as val_file:
+        for start in range(split_idx, total_tokens, chunk_tokens):
+            end = min(start + chunk_tokens, total_tokens)
+            np.asarray(data[start:end], dtype=dtype).tofile(val_file)
+
+    in_place = train_out_path.resolve() == source_bin_path.resolve()
+    train_target = (
+        train_out_path.with_suffix(train_out_path.suffix + ".tmp")
+        if in_place
+        else train_out_path
+    )
+    with train_target.open("wb") as train_file:
+        for start in range(0, split_idx, chunk_tokens):
+            end = min(start + chunk_tokens, split_idx)
+            np.asarray(data[start:end], dtype=dtype).tofile(train_file)
+
     del data
+    if in_place:
+        os.replace(train_target, train_out_path)
 
-    val_tokens.tofile(val_out_path)
-    train_tokens.tofile(train_out_path)
-
+    num_train = split_idx
+    num_val = total_tokens - split_idx
     logger.info(
         "Split %d tokens into train (%d -> %s) and val (%d -> %s).",
         total_tokens,
-        len(train_tokens),
+        num_train,
         train_out_path,
-        len(val_tokens),
+        num_val,
         val_out_path,
     )
-    return len(train_tokens), len(val_tokens)
+    return num_train, num_val
