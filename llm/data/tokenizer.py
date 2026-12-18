@@ -39,7 +39,7 @@ class TokenizerConfig:
     vocab_size: int = 32000
     min_frequency: int = 2
     special_tokens: tuple[str, ...] = SPECIAL_TOKENS
-    max_train_docs: int | None = 100_000
+    max_train_docs: int | None = 25_000
 
 
 def iter_jsonl_texts(jsonl_path: Path, text_field: str = "text") -> Iterator[str]:

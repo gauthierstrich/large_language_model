@@ -60,49 +60,30 @@ def _prepare_or_copy_data(num_samples: int) -> None:
     )
     if not data_ready_on_drive:
         print(
-            f"[colab-train] Data missing on Drive -> preparing {num_samples:,} "
-            "FineWeb-2 French documents...",
+            f"[colab-train] Data missing on Drive -> streaming {num_samples:,} "
+            "FineWeb-2 French documents with Drive shard checkpoints...",
             flush=True,
         )
-        for name in REQUIRED_DATA_FILES:
-            local_file = LOCAL_DATA_DIR / name
-            if local_file.exists():
-                local_file.unlink()
-
-        raw_jsonl = LOCAL_DATA_DIR / f"fineweb_fr_{num_samples}.jsonl"
         _run(
             [
                 sys.executable,
-                "scripts/extract_data.py",
+                "-u",
+                "scripts/prepare_fineweb_resumable.py",
                 "--num-samples",
                 str(num_samples),
-                "--output",
-                str(raw_jsonl),
-            ],
-            cwd=REPO_DIR,
-        )
-        _run(
-            [
-                sys.executable,
-                "scripts/prepare_data.py",
-                "--input",
-                str(raw_jsonl),
-                "--tokenizer-out",
-                str(LOCAL_DATA_DIR / "tokenizer.json"),
-                "--bin-out",
-                str(LOCAL_DATA_DIR / "train.bin"),
-                "--val-out",
-                str(LOCAL_DATA_DIR / "val.bin"),
+                "--shard-size",
+                "250000",
+                "--bpe-docs",
+                "25000",
                 "--val-ratio",
                 "0.01",
+                "--drive-dir",
+                str(DRIVE_DATA_DIR),
+                "--local-dir",
+                str(LOCAL_DATA_DIR),
             ],
             cwd=REPO_DIR,
         )
-        raw_jsonl.unlink(missing_ok=True)
-
-        for name in REQUIRED_DATA_FILES:
-            shutil.copy2(LOCAL_DATA_DIR / name, DRIVE_DATA_DIR / name)
-        print("[colab-train] Processed corpus saved to Google Drive.", flush=True)
     else:
         print(
             "[colab-train] Corpus found on Drive -> copying to local SSD "
