@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import dataclasses
+import itertools
 import json
 import logging
 from pathlib import Path
@@ -37,6 +38,7 @@ class TokenizerConfig:
     vocab_size: int = 32000
     min_frequency: int = 2
     special_tokens: tuple[str, ...] = SPECIAL_TOKENS
+    max_train_docs: int | None = 100_000
 
 
 def iter_jsonl_texts(jsonl_path: Path, text_field: str = "text") -> Iterator[str]:
@@ -91,7 +93,10 @@ def train_bpe_tokenizer(
         special_tokens=list(cfg.special_tokens),
         min_frequency=cfg.min_frequency,
     )
-    tokenizer.train_from_iterator(iter_jsonl_texts(jsonl_path), trainer=trainer)
+    text_iter: Iterator[str] = iter_jsonl_texts(jsonl_path)
+    if cfg.max_train_docs is not None:
+        text_iter = itertools.islice(text_iter, cfg.max_train_docs)
+    tokenizer.train_from_iterator(text_iter, trainer=trainer)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tokenizer.save(str(output_path))
@@ -119,16 +124,18 @@ def encode_corpus_to_bin(
     jsonl_path: Path,
     tokenizer: Tokenizer,
     output_bin_path: Path,
+    batch_size: int = 4096,
 ) -> int:
     """Encodes all documents into a flat binary file of token IDs.
 
-    Each document is terminated by `EOS_TOKEN` so that independent documents
-    remain delineated in the contiguous token stream.
+    Uses Rust multi-threaded `encode_batch` in chunks of `batch_size` documents
+    and appends `EOS_TOKEN` after each document.
 
     Args:
         jsonl_path: Path to the source JSONL corpus.
         tokenizer: Trained tokenizer used to encode documents.
         output_bin_path: Destination path for the raw binary token file.
+        batch_size: Number of documents encoded per parallel batch.
 
     Returns:
         Total number of tokens written to `output_bin_path`.
@@ -145,14 +152,29 @@ def encode_corpus_to_bin(
     dtype = select_token_dtype(tokenizer.get_vocab_size())
     output_bin_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Stream encoded documents directly to disk to keep peak RAM bounded.
+    # Stream parallel-encoded batches directly to disk to keep peak RAM bounded.
     total_tokens = 0
+    total_docs = 0
+    text_iter = iter_jsonl_texts(jsonl_path)
     with output_bin_path.open("wb") as bin_file:
-        for text in iter_jsonl_texts(jsonl_path):
-            ids = tokenizer.encode(text).ids
-            ids.append(eos_id)
-            np.asarray(ids, dtype=dtype).tofile(bin_file)
-            total_tokens += len(ids)
+        while True:
+            batch = list(itertools.islice(text_iter, batch_size))
+            if not batch:
+                break
+            encodings = tokenizer.encode_batch(batch)
+            chunk_ids: list[int] = []
+            for enc in encodings:
+                chunk_ids.extend(enc.ids)
+                chunk_ids.append(eos_id)
+            np.asarray(chunk_ids, dtype=dtype).tofile(bin_file)
+            total_tokens += len(chunk_ids)
+            total_docs += len(batch)
+            if total_docs % 100_000 < batch_size:
+                logger.info(
+                    "Encoded %d documents (%d tokens)...",
+                    total_docs,
+                    total_tokens,
+                )
 
     logger.info(
         "Encoded %d tokens (%s) to %s.",
