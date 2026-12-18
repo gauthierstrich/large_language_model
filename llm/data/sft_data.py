@@ -76,14 +76,23 @@ def extract_messages(record: dict[str, Any]) -> list[dict[str, str]] | None:
     instruction-style (`instruction` / `prompt` / `question` + `output` /
     `response` / `answer`) schemas.
     """
-    messages = record.get("messages") or record.get("conversations")
+    messages = (
+        record.get("messages")
+        or record.get("conversations")
+        or record.get("conversation")
+    )
     if isinstance(messages, list) and messages:
         turns: list[tuple[str, str]] = []
+        context = str(record.get("context") or "").strip()
+        if context:
+            turns.append(("system", context))
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
             raw_role = str(msg.get("role") or msg.get("from") or "")
-            content = str(msg.get("content") or msg.get("value") or "").strip()
+            content = str(
+                msg.get("content") or msg.get("value") or msg.get("text") or ""
+            ).strip()
             role = _normalize_role(raw_role)
             if role is not None and content:
                 turns.append((role, content))

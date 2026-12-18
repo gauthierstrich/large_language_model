@@ -54,6 +54,20 @@ def test_extract_messages_chat_and_instruction() -> None:
         {"role": "assistant", "content": "Un chat se repose."},
     ]
 
+    french_instruct_record = {
+        "context": "Contexte historique.",
+        "conversation": [
+            {"role": "user", "text": "Qui était Napoléon ?"},
+            {"role": "assistant", "text": "Un empereur français."},
+        ],
+    }
+    msgs3 = extract_messages(french_instruct_record)
+    assert msgs3 == [
+        {"role": "system", "content": "Contexte historique."},
+        {"role": "user", "content": "Qui était Napoléon ?"},
+        {"role": "assistant", "content": "Un empereur français."},
+    ]
+
 
 def _load_tokenizer(tok_path: Path) -> Tokenizer:
     tokenizer = Tokenizer.from_file(str(tok_path))
