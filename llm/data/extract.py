@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 from pathlib import Path
 
-from datasets import Dataset
 from datasets import load_dataset
 
 logger = logging.getLogger(__name__)
@@ -63,12 +63,19 @@ def extract_fineweb_sample(config: ExtractConfig) -> Path:
         streaming=True,
     )
 
-    samples = list(stream_ds.take(config.num_samples))
-    dev_dataset = Dataset.from_list(samples)
-
     config.output_path.parent.mkdir(parents=True, exist_ok=True)
-    dev_dataset.to_json(str(config.output_path), force_ascii=False)
-    logger.info(
-        "Saved %d documents to %s.", len(samples), config.output_path
-    )
+    written = 0
+    with config.output_path.open("w", encoding="utf-8") as out_file:
+        for sample in stream_ds.take(config.num_samples):
+            record = {"text": sample["text"]} if "text" in sample else sample
+            out_file.write(
+                json.dumps(record, ensure_ascii=False, default=str) + "\n"
+            )
+            written += 1
+            if written % 100_000 == 0:
+                logger.info(
+                    "Streamed %d / %d documents...", written, config.num_samples
+                )
+
+    logger.info("Saved %d documents to %s.", written, config.output_path)
     return config.output_path
