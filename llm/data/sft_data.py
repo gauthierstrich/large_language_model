@@ -40,8 +40,8 @@ class SFTDataConfig:
         streaming: Whether to stream the dataset from HuggingFace Hub.
     """
 
-    dataset_name: str = "OpenLLM-France/Luciole-PostTraining-Dataset-1.1"
-    subset_name: str | None = "sft_instruct"
+    dataset_name: str = "angeluriot/french_instruct"
+    subset_name: str | None = None
     split: str = "train"
     tokenizer_path: Path = Path("data/processed/tokenizer.json")
     train_out: Path = Path("data/sft/train.jsonl")

@@ -18,13 +18,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dataset",
         type=str,
-        default="OpenLLM-France/Luciole-PostTraining-Dataset-1.1",
+        default="angeluriot/french_instruct",
         help="HuggingFace dataset repository ID.",
     )
     parser.add_argument(
         "--subset",
         type=str,
-        default="sft_instruct",
+        default="none",
         help="Dataset subset/config name (use 'none' for single-config datasets).",
     )
     parser.add_argument(
