@@ -47,17 +47,19 @@ def find_latest_checkpoint(checkpoint_dir: Path | str) -> Path | None:
 def configure_optimizer(
     model: nn.Module,
     config: TrainConfig,
+    device: torch.device | None = None,
 ) -> torch.optim.AdamW:
     """Creates an AdamW optimizer with decoupled weight decay.
 
     Weight decay is applied only to 2D+ weight tensors (linear projections and
     embeddings) and disabled for 1D parameters (normalization scales and
-    biases).
+    biases). Enables `fused=True` automatically on CUDA devices.
 
     Args:
         model: The PyTorch model to optimize.
         config: Training configuration specifying `learning_rate`,
             `weight_decay`, and `betas`.
+        device: Optional target device used to enable fused CUDA kernels.
 
     Returns:
         A configured `torch.optim.AdamW` instance.
@@ -69,10 +71,12 @@ def configure_optimizer(
         {"params": decay_params, "weight_decay": config.weight_decay},
         {"params": nodecay_params, "weight_decay": 0.0},
     ]
+    use_fused = device is not None and device.type == "cuda"
     return torch.optim.AdamW(
         optim_groups,
         lr=config.learning_rate,
         betas=config.betas,
+        fused=use_fused,
     )
 
 
@@ -85,6 +89,7 @@ class Trainer:
         train_loader: DataLoader,
         val_loader: DataLoader,
         config: TrainConfig,
+        compile_model: bool = False,
     ) -> None:
         """Initializes the trainer, optimizer, and mixed-precision state.
 
@@ -96,15 +101,23 @@ class Trainer:
             val_loader: DataLoader yielding `(inputs, targets)` batches for
                 validation.
             config: Training hyperparameters and runtime settings.
+            compile_model: Whether to wrap `model` with `torch.compile` on CUDA.
         """
         self.config = config
         self.device, self.dtype = resolve_device_and_dtype(
             config.device, config.dtype
         )
-        self.model = model.to(self.device)
+        self.raw_model = model.to(self.device)
+        if compile_model and self.device.type == "cuda":
+            logger.info("Compiling model with torch.compile()...")
+            self.model: nn.Module = torch.compile(self.raw_model)  # type: ignore[assignment]
+        else:
+            self.model = self.raw_model
         self.train_loader = train_loader
         self.val_loader = val_loader
-        self.optimizer = configure_optimizer(self.model, config)
+        self.optimizer = configure_optimizer(
+            self.raw_model, config, device=self.device
+        )
 
         self.non_blocking = self.device.type == "cuda"
         self.use_autocast = self.dtype != torch.float32
@@ -159,12 +172,12 @@ class Trainer:
         ckpt_path = ckpt_dir / f"ckpt_step_{step}.pt"
 
         payload = {
-            "model_state_dict": self.model.state_dict(),
+            "model_state_dict": self.raw_model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scaler_state_dict": self.scaler.state_dict(),
             "step": step,
             "train_config": self.config,
-            "model_config": getattr(self.model, "config", None),
+            "model_config": getattr(self.raw_model, "config", None),
         }
         torch.save(payload, ckpt_path)
         logger.info("Saved checkpoint at step %d to %s.", step, ckpt_path)
@@ -190,7 +203,7 @@ class Trainer:
         payload = torch.load(
             path, map_location=self.device, weights_only=False
         )
-        self.model.load_state_dict(payload["model_state_dict"])
+        self.raw_model.load_state_dict(payload["model_state_dict"])
         self.optimizer.load_state_dict(payload["optimizer_state_dict"])
         if "scaler_state_dict" in payload:
             self.scaler.load_state_dict(payload["scaler_state_dict"])

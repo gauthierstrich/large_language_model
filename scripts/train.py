@@ -87,6 +87,18 @@ def _parse_args() -> argparse.Namespace:
         help="Precision: auto (bf16 A100/L4, fp16 T4, fp32 MPS/CPU) or explicit.",
     )
     parser.add_argument(
+        "--model-size",
+        type=str,
+        default="small",
+        choices=("small", "gpt2"),
+        help="Model architecture preset: 'small' (~35.5M) or 'gpt2' (~124M).",
+    )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable torch.compile() on CUDA for faster training.",
+    )
+    parser.add_argument(
         "--resume",
         type=str,
         default=None,
@@ -102,7 +114,7 @@ def main() -> None:
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
     args = _parse_args()
-    gpt_config = GPTConfig()
+    gpt_config = GPTConfig.from_preset(args.model_size)
     train_config = TrainConfig(
         batch_size=args.batch_size,
         gradient_accumulation_steps=args.grad_accum,
@@ -137,7 +149,13 @@ def main() -> None:
     )
 
     model = GPT(gpt_config)
-    trainer = Trainer(model, train_loader, val_loader, train_config)
+    trainer = Trainer(
+        model,
+        train_loader,
+        val_loader,
+        train_config,
+        compile_model=args.compile,
+    )
 
     start_step = 0
     if args.resume == "auto":

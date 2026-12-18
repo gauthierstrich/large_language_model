@@ -71,3 +71,35 @@ class GPTConfig:
     def head_dim(self) -> int:
         """Dimension of each attention head (`d_model // n_heads`)."""
         return self.d_model // self.n_heads
+
+    @classmethod
+    def from_preset(cls, name: str) -> GPTConfig:
+        """Returns a named architecture preset (`'small'` or `'gpt2'`).
+
+        Args:
+            name: Preset identifier (`'small'` ~35.5M params, `'gpt2'` ~124M
+                params matching GPT-2 Small).
+
+        Returns:
+            Configured `GPTConfig` instance.
+
+        Raises:
+            ValueError: If `name` is not a known preset.
+        """
+        presets: dict[str, GPTConfig] = {
+            "small": cls(),
+            "gpt2": cls(
+                vocab_size=32000,
+                context_length=1024,
+                d_model=768,
+                n_layers=12,
+                n_heads=12,
+                dropout=0.0,
+            ),
+        }
+        if name not in presets:
+            raise ValueError(
+                f"Unknown model preset {name!r}. Expected one of "
+                f"{sorted(presets)}."
+            )
+        return presets[name]
