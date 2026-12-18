@@ -91,6 +91,8 @@ def main() -> None:
     model.eval()
 
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
+    if not hasattr(tokenizer, "token_to_id") and hasattr(tokenizer, "compile"):
+        tokenizer = tokenizer.compile()
     eos_id = tokenizer.token_to_id(EOS_TOKEN)
 
     encoded = tokenizer.encode(args.prompt)

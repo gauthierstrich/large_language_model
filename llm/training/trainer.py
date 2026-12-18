@@ -113,8 +113,10 @@ class Trainer:
         if compile_model and self.device.type == "cuda":
             major, _ = torch.cuda.get_device_capability(self.device)
             if major >= 8:
-                logger.info("Compiling model with torch.compile()...")
-                self.model: nn.Module = torch.compile(self.raw_model)  # type: ignore[assignment]
+                logger.info("Compiling model with torch.compile(dynamic=True)...")
+                self.model: nn.Module = torch.compile(  # type: ignore[assignment]
+                    self.raw_model, dynamic=True
+                )
             else:
                 logger.warning(
                     "Skipping torch.compile() on GPU with compute capability "
@@ -245,8 +247,18 @@ class Trainer:
         )
         return next_step
 
+    @staticmethod
+    def _format_eta(seconds: float) -> str:
+        """Formats remaining seconds as `HHh MMm SSs` or `MMm SSs`."""
+        secs = max(0, int(seconds))
+        hours, rem = divmod(secs, 3600)
+        minutes, secs = divmod(rem, 60)
+        if hours > 0:
+            return f"{hours:02d}h {minutes:02d}m {secs:02d}s"
+        return f"{minutes:02d}m {secs:02d}s"
+
     def train(self, start_step: int = 0) -> None:
-        """Runs the main pre-training loop until `config.max_steps`.
+        """Runs the main training loop until `config.max_steps`.
 
         Args:
             start_step: Initial optimizer step index (for resuming runs).
@@ -256,6 +268,7 @@ class Trainer:
         accum_steps = self.config.gradient_accumulation_steps
 
         last_saved_step = -1
+        run_start = time.perf_counter()
         for step in range(start_step, self.config.max_steps):
             step_start = time.perf_counter()
             lr = get_lr(step, self.config)
@@ -297,17 +310,25 @@ class Trainer:
             if step % self.config.log_interval == 0:
                 if self.device.type == "cuda":
                     torch.cuda.synchronize(self.device)
-                elapsed = max(time.perf_counter() - step_start, 1e-6)
+                now = time.perf_counter()
+                elapsed = max(now - step_start, 1e-6)
                 tok_per_sec = tokens_this_step / elapsed
+                steps_done = step - start_step + 1
+                steps_remaining = max(0, self.config.max_steps - 1 - step)
+                avg_step_time = (now - run_start) / steps_done
+                eta_str = self._format_eta(avg_step_time * steps_remaining)
+                pct = 100.0 * (step + 1) / self.config.max_steps
                 logger.info(
-                    "step %d/%d | loss %.4f | lr %.2e | %.0f ms/step | "
-                    "%.0f tok/s",
+                    "step %d/%d (%.1f%%) | loss %.4f | lr %.2e | "
+                    "%.0f ms/step | %.0f tok/s | ETA %s",
                     step,
                     self.config.max_steps,
+                    pct,
                     accum_loss,
                     lr,
                     elapsed * 1000.0,
                     tok_per_sec,
+                    eta_str,
                 )
 
             if step % self.config.eval_interval == 0:

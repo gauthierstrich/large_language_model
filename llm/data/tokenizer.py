@@ -16,7 +16,6 @@ from tokenizers import Tokenizer
 from tokenizers import decoders
 from tokenizers import models
 from tokenizers import pre_tokenizers
-from tokenizers import trainers
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +87,8 @@ def train_bpe_tokenizer(
     tokenizer = Tokenizer(models.BPE())
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tokenizer.decoder = decoders.ByteLevel()
+
+    from tokenizers import trainers
 
     trainer = trainers.BpeTrainer(
         vocab_size=cfg.vocab_size,
