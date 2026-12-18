@@ -113,10 +113,11 @@ class TokenMemmapDataset(Dataset):
         self.context_length = context_length
 
     def __len__(self) -> int:
-        return max(0, len(self.data) - self.context_length)
+        return max(0, (len(self.data) - 1) // self.context_length)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        start = idx * self.context_length
         chunk = torch.from_numpy(
-            self.data[idx : idx + self.context_length + 1].astype(np.int64)
+            self.data[start : start + self.context_length + 1].astype(np.int64)
         )
         return chunk[:-1], chunk[1:]

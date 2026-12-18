@@ -101,3 +101,68 @@ class GPT(nn.Module):
             targets.view(-1),
         )
         return logits, loss
+
+    @torch.no_grad()
+    def generate(
+        self,
+        idx: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        eos_token_id: int | None = None,
+    ) -> torch.Tensor:
+        """Autoregressively generates new token IDs from a conditioning prompt.
+
+        Args:
+            idx: Conditioning token IDs of shape `(B, T)`.
+            max_new_tokens: Maximum number of tokens to generate.
+            temperature: Sampling temperature (`> 0.0`). Lower values make
+                output more deterministic; `0.0` uses greedy decoding.
+            top_k: Optional top-k filtering before sampling.
+            eos_token_id: Optional token ID that stops generation early when
+                all sequences in the batch emit it.
+
+        Returns:
+            Tensor of shape `(B, T + generated)` containing prompt and
+            generated token IDs.
+        """
+        if max_new_tokens < 0:
+            raise ValueError(
+                f"max_new_tokens must be non-negative, got {max_new_tokens}."
+            )
+        if temperature < 0.0:
+            raise ValueError(
+                f"temperature must be non-negative, got {temperature}."
+            )
+
+        was_training = self.training
+        self.eval()
+        try:
+            for _ in range(max_new_tokens):
+                idx_cond = idx[:, -self.config.context_length :]
+                logits, _ = self(idx_cond)
+                next_logits = logits[:, -1, :]
+
+                if temperature == 0.0:
+                    next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
+                else:
+                    scaled_logits = next_logits / temperature
+                    if top_k is not None and top_k > 0:
+                        k = min(top_k, scaled_logits.size(-1))
+                        top_vals, _ = torch.topk(scaled_logits, k)
+                        threshold = top_vals[:, [-1]]
+                        scaled_logits = scaled_logits.masked_fill(
+                            scaled_logits < threshold, float("-inf")
+                        )
+                    probs = F.softmax(scaled_logits, dim=-1)
+                    next_token = torch.multinomial(probs, num_samples=1)
+
+                idx = torch.cat((idx, next_token), dim=1)
+                if eos_token_id is not None and torch.all(
+                    next_token == eos_token_id
+                ):
+                    break
+        finally:
+            if was_training:
+                self.train()
+        return idx
