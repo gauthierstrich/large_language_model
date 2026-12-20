@@ -25,13 +25,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        required=True,
+        default=Path("checkpoints/v2"),
         help="Path to a .pt checkpoint file or a checkpoint directory.",
     )
     parser.add_argument(
         "--tokenizer",
         type=Path,
-        default=Path("data/processed/tokenizer.json"),
+        default=Path("data/processed/v2/tokenizer.json"),
         help="Path to the trained tokenizer.json file.",
     )
     parser.add_argument(
