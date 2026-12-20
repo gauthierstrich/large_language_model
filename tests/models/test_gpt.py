@@ -1,4 +1,4 @@
-"""Lightweight unit tests for the full GPT model (no training)."""
+"""Lightweight unit tests for the full GPT / MoE model (no training)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ class GPTTest(unittest.TestCase):
             d_model=32,
             n_layers=2,
             n_heads=4,
+            n_kv_heads=2,
             dropout=0.1,
         )
         self.model = GPT(self.config)
@@ -68,6 +69,42 @@ class GPTTest(unittest.TestCase):
             logits2, _ = self.model(idx2)
 
         torch.testing.assert_close(logits1[:, :4, :], logits2[:, :4, :])
+
+    def test_moe_end_to_end_forward_backward_and_generate(self) -> None:
+        moe_cfg = GPTConfig(
+            vocab_size=64,
+            context_length=16,
+            d_model=32,
+            n_layers=2,
+            n_heads=4,
+            n_kv_heads=2,
+            d_ff=64,
+            n_experts=4,
+            top_k=2,
+            aux_loss_coef=0.01,
+            dropout=0.0,
+        )
+        moe_model = GPT(moe_cfg)
+        total, active = moe_model.count_parameters()
+        self.assertGreater(total, active)
+
+        idx = torch.randint(0, moe_cfg.vocab_size, (2, 10))
+        targets = torch.randint(0, moe_cfg.vocab_size, (2, 10))
+        logits, loss = moe_model(idx, targets)
+        self.assertEqual(logits.shape, (2, 10, moe_cfg.vocab_size))
+        self.assertIsNotNone(loss)
+        loss.backward()
+
+        # Router gate must receive finite gradients.
+        for block in moe_model.blocks:
+            gate_grad = block.ffn.router.gate.weight.grad  # type: ignore[union-attr]
+            self.assertIsNotNone(gate_grad)
+            self.assertTrue(torch.isfinite(gate_grad).all())
+
+        # Generation must work end-to-end with RoPE + GQA + MoE.
+        prompt = torch.randint(0, moe_cfg.vocab_size, (1, 4))
+        generated = moe_model.generate(prompt, max_new_tokens=5, temperature=0.0)
+        self.assertEqual(generated.shape, (1, 9))
 
 
 if __name__ == "__main__":

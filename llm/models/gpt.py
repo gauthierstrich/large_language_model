@@ -1,4 +1,4 @@
-"""GPT-style decoder-only Transformer language model."""
+"""Modern GPT / MoE decoder-only Transformer language model."""
 
 from __future__ import annotations
 
@@ -11,13 +11,17 @@ import torch.nn.functional as F
 from llm.models.block import TransformerBlock
 from llm.models.config import GPTConfig
 from llm.models.norm import RMSNorm
+from llm.models.rope import precompute_rope_freqs
 
 
 class GPT(nn.Module):
-    """Decoder-only Transformer language model with tied embeddings."""
+    """Decoder-only Transformer language model with RoPE, GQA, SwiGLU, and MoE."""
+
+    rope_cos: torch.Tensor
+    rope_sin: torch.Tensor
 
     def __init__(self, config: GPTConfig) -> None:
-        """Initializes embeddings, Transformer blocks, and language model head.
+        """Initializes embeddings, RoPE buffers, Transformer blocks, and LM head.
 
         Args:
             config: Model hyperparameters.
@@ -26,8 +30,15 @@ class GPT(nn.Module):
         self.config = config
 
         self.token_emb = nn.Embedding(config.vocab_size, config.d_model)
-        self.pos_emb = nn.Embedding(config.context_length, config.d_model)
         self.emb_dropout = nn.Dropout(config.dropout)
+
+        cos, sin = precompute_rope_freqs(
+            head_dim=config.head_dim,
+            max_seq_len=config.context_length,
+            theta=config.rope_theta,
+        )
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
 
         self.blocks = nn.ModuleList(
             [TransformerBlock(config) for _ in range(config.n_layers)]
@@ -56,12 +67,31 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
+    def count_parameters(self) -> tuple[int, int]:
+        """Returns `(total_params, active_params_per_token)`.
+
+        For dense models, both counts are equal. For MoE models, `active`
+        counts shared parameters plus only `top_k` out of `n_experts` per layer.
+        """
+        total = sum(p.numel() for p in self.parameters())
+        if self.config.n_experts is None or self.config.top_k is None:
+            return total, total
+
+        inactive_experts = self.config.n_experts - self.config.top_k
+        expert_params_per_layer = sum(
+            p.numel() for p in self.blocks[0].ffn.experts[0].parameters()  # type: ignore[union-attr]
+        )
+        inactive_total = (
+            self.config.n_layers * inactive_experts * expert_params_per_layer
+        )
+        return total, total - inactive_total
+
     def forward(
         self,
         idx: torch.Tensor,
         targets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Runs a forward pass and optionally computes next-token loss.
+        """Runs a forward pass and optionally computes next-token + MoE aux loss.
 
         Args:
             idx: Token IDs of shape `(B, T)` with `T <= config.context_length`.
@@ -83,12 +113,16 @@ class GPT(nn.Module):
                 f"context_length ({self.config.context_length})."
             )
 
-        positions = torch.arange(0, seq_len, device=idx.device)
-        # Shapes: token_emb (B, T, D), pos_emb (T, D) -> x (B, T, D).
-        x = self.emb_dropout(self.token_emb(idx) + self.pos_emb(positions))
+        cos = self.rope_cos[:seq_len]
+        sin = self.rope_sin[:seq_len]
 
+        x = self.emb_dropout(self.token_emb(idx))
+
+        aux_losses: list[torch.Tensor] = []
         for block in self.blocks:
-            x = block(x)
+            x, aux_loss = block(x, cos, sin)
+            if aux_loss is not None:
+                aux_losses.append(aux_loss)
 
         x = self.final_norm(x)
         logits = self.lm_head(x)
@@ -100,6 +134,9 @@ class GPT(nn.Module):
             logits.view(-1, logits.size(-1)),
             targets.view(-1),
         )
+        if aux_losses and self.config.aux_loss_coef > 0.0:
+            mean_aux_loss = torch.stack(aux_losses).mean()
+            loss = loss + self.config.aux_loss_coef * mean_aux_loss
         return logits, loss
 
     @torch.no_grad()

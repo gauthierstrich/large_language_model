@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 from pathlib import Path
 
@@ -131,9 +132,39 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model-size",
         type=str,
-        default="small",
-        choices=("small", "gpt2"),
-        help="Model architecture preset: 'small' (~35.5M) or 'gpt2' (~124M).",
+        default="moe-small",
+        choices=("moe-small", "moe"),
+        help="Model architecture preset: 'moe-small' or 'moe' (8x experts, top-2).",
+    )
+    parser.add_argument(
+        "--n-experts",
+        type=int,
+        default=None,
+        help="Override number of MoE experts per layer.",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Override number of active MoE experts per token.",
+    )
+    parser.add_argument(
+        "--aux-loss-coef",
+        type=float,
+        default=None,
+        help="Override MoE load-balancing auxiliary loss coefficient.",
+    )
+    parser.add_argument(
+        "--n-kv-heads",
+        type=int,
+        default=None,
+        help="Override number of key/value heads for GQA.",
+    )
+    parser.add_argument(
+        "--context-length",
+        type=int,
+        default=None,
+        help="Override maximum context length.",
     )
     parser.add_argument(
         "--compile",
@@ -157,6 +188,19 @@ def main() -> None:
     )
     args = _parse_args()
     gpt_config = GPTConfig.from_preset(args.model_size)
+    overrides = {
+        k: v
+        for k, v in {
+            "n_experts": args.n_experts,
+            "top_k": args.top_k,
+            "aux_loss_coef": args.aux_loss_coef,
+            "n_kv_heads": args.n_kv_heads,
+            "context_length": args.context_length,
+        }.items()
+        if v is not None
+    }
+    if overrides:
+        gpt_config = dataclasses.replace(gpt_config, **overrides)
     train_config = TrainConfig(
         batch_size=args.batch_size,
         gradient_accumulation_steps=args.grad_accum,
@@ -198,6 +242,13 @@ def main() -> None:
     )
 
     model = GPT(gpt_config)
+    total_params, active_params = model.count_parameters()
+    logging.getLogger(__name__).info(
+        "Initialized model '%s': %.2fM total params (%.2fM active/token).",
+        args.model_size,
+        total_params / 1e6,
+        active_params / 1e6,
+    )
     trainer = Trainer(
         model,
         train_loader,
