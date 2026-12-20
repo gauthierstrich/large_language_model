@@ -1,0 +1,496 @@
+\documentclass{article}
+
+% NeurIPS / NIPS 2017 camera-ready layout for technical report
+\usepackage[final,nonatbib]{nips_2017}
+
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{array}          % raggedright table columns
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{amsmath}        % mathematical environments
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+\usepackage{microtype}      % microtypography
+\usepackage{xcolor}         % subtle palette for diagrams & plots
+\usepackage{tikz}           % vector architecture & pipeline diagrams
+\usepackage{pgfplots}       % publication-quality vector plots
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric, fit, backgrounds}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\title{From-Scratch Pre-Training and Supervised Fine-Tuning of a 110M-Parameter French Decoder-Only Transformer}
+
+\author{
+  Gauthier Strich\thanks{Technical Report (v2 --- Pre-Training and Post-Training Phase 1 Complete). Source code, autonomous Google Colab notebooks, training logs, and unit tests are publicly available at \url{https://github.com/gauthierstrich/large_language_model}.} \\
+  Independent Researcher \\
+  \texttt{https://github.com/gauthierstrich/large\_language\_model}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+We present the second technical report (v2) documenting the complete from-scratch pre-training and Phase~1 post-training (Supervised Fine-Tuning, SFT) of a 110.3M-parameter French decoder-only Transformer language model built in pure PyTorch. Our architecture pairs a GPT-2 Small core ($d_{\text{model}} = 768$, $L = 12$, $H = 12$, $T_{\max} = 1024$) with Pre-Norm \texttt{float32}-upcast \texttt{RMSNorm}, FlashAttention-dispatched causal scaled dot-product attention, bias-free GELU MLPs, weight-tied embeddings, and depth-scaled residual initialization. In Phase~0 (Pre-Training), we stream 2,000,000 French web documents from FineWeb-2 (\texttt{fra\_Latn}) through a zero-JSONL resumable sharded pipeline using a dedicated 32,000-token Byte-Level BPE tokenizer (\texttt{uint16} memory-mapped binaries) and train for 40,000 optimizer steps ($2.62\text{B}$ tokens, $D/N \approx 23.8$, $C \approx 1.74\text{ EFLOPs}$) on a single NVIDIA A100-SXM4-40GB GPU. The base model achieves a sustained throughput of 184,292~tokens/s (36.8\% exact PaLM MFU) and converges monotonically to a validation cross-entropy loss of \textbf{3.0304} (perplexity \textbf{20.71}, generalization gap 0.0954~nats). In Phase~1 (SFT), we initialize model weights from the final pre-training checkpoint with a fresh optimizer, introduce dropout regularization ($0.05$), and fine-tune on 45,000 filtered 100\% French conversations from \texttt{angeluriot/french\_instruct} (43,650 train / 1,350 validation) using zero-vocabulary-expansion chat templating, multi-turn assistant-only loss masking (\texttt{-100}), dynamic right-padding (\texttt{pad\_to\_multiple\_of=64}), and \texttt{torch.compile(dynamic=True)}. Over 2 epochs (2,730 steps, 9.58~minutes wall-clock at 164,170~tokens/s), validation loss drops from \textbf{2.3148} (perplexity \textbf{10.12}) to \textbf{1.9168} best / \textbf{1.9172} final (perplexity \textbf{6.80}, a \textbf{32.8\%} perplexity reduction) without overfitting. We conclude with our roadmap for Phase~2 preference alignment (DPO/GRPO) and standardized French benchmark evaluation.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Autoregressive decoder-only Transformers~\cite{vaswani2017attention,radford2019language} trained via next-token prediction and subsequently aligned through post-training~\cite{ouyang2022instructgpt} form the backbone of modern Large Language Models (LLMs). While frontier systems rely on thousands of accelerators, executing the full pre-training and post-training lifecycle from scratch on a single cloud GPU remains a rigorous testbed for systems engineering, scaling laws, and non-English language modeling---particularly for French.
+
+Delivering a reproducible end-to-end LLM on preemptible cloud infrastructure (Google Colab) requires solving both algorithmic and systems challenges: avoiding host memory and Arrow serialization bottlenecks during multi-billion-token ingestion, maximizing Tensor Core utilization on small models that are prone to memory-bandwidth limits, surviving VM preemptions via atomic state persistence, and transitioning cleanly from continuous-stream pre-training to variable-length multi-turn instruction tuning without destabilizing a 110M-parameter backbone.
+
+Building upon our v1 architectural report, this \textbf{Version~2 (v2)} technical report documents the completed \textbf{Phase~0 (Pre-Training)} and \textbf{Phase~1 (Supervised Fine-Tuning)} milestones of our \texttt{llm} v0.1.0 project. Our core contributions are:
+
+\begin{itemize}
+  \item \textbf{Modernized, Modular GPT Architecture:} A clean PyTorch decoder-only Transformer with Pre-Norm \texttt{float32}-upcast \texttt{RMSNorm}~\cite{zhang2019rmsnorm}, FlashAttention-backed causal SDPA~\cite{dao2022flashattention}, bias-free GELU MLPs~\cite{hendrycks2016gelu}, tied embeddings~\cite{press2017tying}, and depth-scaled residual initialization~\cite{radford2019language}, provided in \texttt{small} (35.53M) and \texttt{gpt2} (110.32M) presets.
+  \item \textbf{Completed Chinchilla-Aligned French Pre-Training:} Full 40,000-step ($2.62\text{B}$-token) pre-training on FineWeb-2 (\texttt{fra\_Latn})~\cite{penedo2024fineweb} via a zero-JSONL resumable sharded pipeline, sustaining 184.3k~tokens/s (36.8\% PaLM MFU) on A100-40GB and reaching \texttt{val\_loss = 3.0304} (PPL~20.71).
+  \item \textbf{Multi-Turn French SFT Post-Training Pipeline:} An end-to-end SFT stack (\texttt{sft\_data.py}, \texttt{sft\_dataset.py}, \texttt{train\_sft.py}, \texttt{colab\_sft.ipynb}) operating on 45,000 filtered French dialogues from \texttt{angeluriot/french\_instruct} with zero vocabulary expansion, multi-turn assistant-only loss masking, dynamic 64-aligned right-padding, and \texttt{torch.compile(dynamic=True)}, achieving \texttt{val\_loss = 1.9172} (PPL~6.80, $-32.8\%$) in 9.58~minutes.
+  \item \textbf{Software Rigor and End-to-End Verification:} Ten iterative GitHub milestones backed by strict \texttt{ruff} linting, live ETA telemetry, autonomous Colab notebooks, and 44 unit tests spanning model, training, data, and SFT subsystems.
+\end{itemize}
+
+\section{Model Architecture}
+\label{sec:architecture}
+
+Our model family implements a decoder-only Transformer~\cite{vaswani2017attention,radford2019language} modernized with Pre-Norm stabilization~\cite{xiong2020prenorm} and Root Mean Square Layer Normalization~\cite{zhang2019rmsnorm}. Given discrete token indices $\mathbf{x} = (x_1, \dots, x_T) \in \{0, \dots, V-1\}^T$ with $T \le T_{\max}$, the network computes next-token logits $\mathbf{Z} \in \mathbb{R}^{T \times V}$ as detailed below and illustrated in Figure~\ref{fig:architecture}.
+
+\subsection{Mathematical Formulation}
+
+\paragraph{Input Embeddings and Pre-Norm RMSNorm.}
+Token indices are embedded via $\mathbf{W}_e \in \mathbb{R}^{V \times d_{\text{model}}}$ and summed with learned absolute positional embeddings $\mathbf{W}_p \in \mathbb{R}^{T_{\max} \times d_{\text{model}}}$:
+\begin{equation}
+  \mathbf{h}^{(0)} = \mathrm{Dropout}\!\left(\mathbf{W}_e[\mathbf{x}] + \mathbf{W}_p[0:T]\right) \in \mathbb{R}^{T \times d_{\text{model}}}.
+\end{equation}
+Prior to each sub-layer and the final output projection, hidden states pass through \texttt{RMSNorm}~\cite{zhang2019rmsnorm} computed in \texttt{float32} for mixed-precision numerical stability and cast back to the activation dtype:
+\begin{equation}
+  \mathrm{RMSNorm}(\mathbf{u}) = \frac{\mathbf{u}}{\sqrt{\frac{1}{d_{\text{model}}} \sum_{i=1}^{d_{\text{model}}} u_i^2 + \epsilon}} \odot \boldsymbol{\gamma}, \qquad \epsilon = 10^{-6}.
+\end{equation}
+
+\paragraph{Causal Multi-Head Self-Attention and GELU MLP.}
+Each Transformer block projects normalized activations into $H$ heads of dimension $d_h = d_{\text{model}} / H$ via bias-free matrices $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V \in \mathbb{R}^{d_{\text{model}} \times d_{\text{model}}}$, invoking PyTorch's fused \texttt{F.scaled\_dot\_product\_attention(..., is\_causal=True)} for automatic FlashAttention~\cite{dao2022flashattention} dispatch, followed by a bias-free two-layer GELU MLP~\cite{hendrycks2016gelu} ($d_{\text{ff}} = 4 d_{\text{model}}$):
+\begin{align}
+  \mathbf{a}^{(\ell)} &= \mathbf{h}^{(\ell-1)} + \mathrm{CausalSelfAttention}\!\left(\mathrm{RMSNorm}_1(\mathbf{h}^{(\ell-1)})\right), \\
+  \mathbf{h}^{(\ell)} &= \mathbf{a}^{(\ell)} + \mathrm{MLP}\!\left(\mathrm{RMSNorm}_2(\mathbf{a}^{(\ell)})\right), \qquad \ell = 1, \dots, L.
+\end{align}
+
+\paragraph{Weight-Tied LM Head, Initialization, and Autoregressive Decoding.}
+Following $\mathbf{h}_{\text{out}} = \mathrm{RMSNorm}_{\text{final}}(\mathbf{h}^{(L)})$, logits are computed with a weight-tied projection~\cite{press2017tying}: $\mathbf{Z} = \mathbf{h}_{\text{out}}\mathbf{W}_e^\top$. All linear and embedding weights are initialized from $\mathcal{N}(0, 0.02^2)$, while residual projections (\texttt{output\_proj.weight} and \texttt{down\_proj.weight}) are depth-scaled by $1/\sqrt{2L}$~\cite{radford2019language} ($\sigma_{\text{resid}} \approx 0.00408$ for $L=12$). At inference time, \texttt{GPT.generate()} and \texttt{scripts/generate.py} support sliding-window decoding up to $T_{\max}$ with greedy ($\tau = 0$), temperature-scaled, and top-$k$ sampling, halting early upon emitting \texttt{<|endoftext|>}.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}[
+    node distance=0.42cm and 0.85cm,
+    box/.style={rectangle, draw=black!75, rounded corners=2pt, minimum width=3.55cm, minimum height=0.55cm, align=center, font=\footnotesize},
+    norm/.style={box, fill=blue!8},
+    attn/.style={box, fill=teal!10},
+    mlp/.style={box, fill=orange!10},
+    emb/.style={box, fill=gray!10},
+    op/.style={circle, draw=black!75, inner sep=1pt, minimum size=0.40cm, font=\footnotesize\bfseries, fill=white},
+    arr/.style={-{Stealth[length=2.1mm]}, semithick, draw=black!80}
+  ]
+    \node[emb] (in) {Token IDs $\mathbf{x} \in \{0,\dots,V\!-\!1\}^T$};
+    \node[emb, above=0.42cm of in] (emb) {Token Emb $\mathbf{W}_e$ + Pos Emb $\mathbf{W}_p$};
+    \node[box, fill=violet!8, minimum height=1.3cm, above=0.50cm of emb] (blocks) {\textbf{$L \times$ TransformerBlock}\\{\scriptsize Pre-Norm RMSNorm + SDPA + GELU}};
+    \node[norm, above=0.50cm of blocks] (fnorm) {Final \texttt{RMSNorm} (\texttt{fp32})};
+    \node[emb, above=0.42cm of fnorm] (head) {LM Head $\mathbf{W}_e^\top$ (Weight-Tied)};
+
+    \draw[arr] (in) -- (emb);
+    \draw[arr] (emb) -- (blocks);
+    \draw[arr] (blocks) -- (fnorm);
+    \draw[arr] (fnorm) -- (head);
+
+    \draw[arr, dashed, blue!60!black] (emb.west) -- ++(-0.55,0) |- node[pos=0.25, left, font=\scriptsize, text=blue!60!black, align=right] {Tied\\Weights} (head.west);
+
+    \node[norm, right=2.05cm of emb, yshift=-0.1cm] (n1) {\texttt{RMSNorm}$_1$ (\texttt{fp32} upcast)};
+    \node[attn, above=0.32cm of n1] (sa) {Causal Multi-Head SDPA\\{\scriptsize FlashAttention, $H$ heads, no bias}};
+    \node[op, above=0.32cm of sa] (add1) {$+$};
+    \node[norm, above=0.32cm of add1] (n2) {\texttt{RMSNorm}$_2$ (\texttt{fp32} upcast)};
+    \node[mlp, above=0.32cm of n2] (ffn) {GELU MLP ($d_{\text{model}}\!\to\!4d_{\text{model}}\!\to\!d_{\text{model}}$)};
+    \node[op, above=0.32cm of ffn] (add2) {$+$};
+
+    \coordinate[below=0.32cm of n1] (bin);
+    \coordinate[above=0.32cm of add2] (bout);
+
+    \draw[arr] (bin) -- (n1);
+    \draw[arr] (n1) -- (sa);
+    \draw[arr] (sa) -- (add1);
+    \draw[arr] (add1) -- (n2);
+    \draw[arr] (n2) -- (ffn);
+    \draw[arr] (ffn) -- (add2);
+    \draw[arr] (add2) -- (bout);
+
+    \draw[arr] (bin) -- ++(2.15,0) |- (add1.east);
+    \draw[arr] (add1.north) ++(0,0.11) -- ++(2.15,0) |- (add2.east);
+
+    \begin{scope}[on background layer]
+      \node[draw=black!50, dashed, rounded corners=4pt, fill=gray!3, inner sep=7pt, fit=(n1) (sa) (add1) (n2) (ffn) (add2) (bin) (bout), label={[font=\scriptsize\bfseries]above:Single Pre-Norm Transformer Block ($\times L$)}] (zoombox) {};
+    \end{scope}
+
+    \draw[dotted, thick, black!55] (blocks.north east) -- (zoombox.north west);
+    \draw[dotted, thick, black!55] (blocks.south east) -- (zoombox.south west);
+  \end{tikzpicture}
+  \caption{Decoder-only Transformer architecture (\texttt{GPT}, \texttt{llm/models/}). Left: end-to-end forward pass with weight-tied embeddings and output projection. Right: internal structure of a Pre-Norm \texttt{TransformerBlock} combining \texttt{float32}-upcast \texttt{RMSNorm}, FlashAttention-dispatched causal SDPA, and a bias-free GELU MLP with depth-scaled residual projections.}
+  \label{fig:architecture}
+\end{figure}
+
+\subsection{Architecture Presets and Parameter Breakdown}
+
+Table~\ref{tab:arch} reports exact layer-wise parameter counts for both validated presets (\texttt{small} and \texttt{gpt2}) alongside OpenAI's reference GPT-2 Small~\cite{radford2019language}. Because our \texttt{gpt2} preset shares the exact Transformer core dimensions of GPT-2 Small ($d_{\text{model}} = 768, L = 12, H = 12, d_{\text{ff}} = 3072$), the 14.1M parameter difference arises solely from our compact 32,000-token French BPE vocabulary (vs.\ 50,257) and the omission of linear biases. Note that the learned absolute positional embedding table imposes a strict context ceiling of $T_{\max} = 1024$ tokens, which directly governs our SFT filtering policy in Section~\ref{sec:sft}.
+
+\begin{table}[t]
+  \caption{Architectural hyperparameters and exact parameter breakdown for our \texttt{small} and \texttt{gpt2} presets alongside reference GPT-2 Small.}
+  \label{tab:arch}
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lrrr}
+    \toprule
+    \textbf{Specification} & \textbf{\texttt{small} (Dev)} & \textbf{\texttt{gpt2} (Trained)} & \textbf{GPT-2 Small (Ref.)} \\
+    \midrule
+    Vocabulary ($V$) / Context ($T_{\max}$) & 32,000 / 512 & 32,000 / 1,024 & 50,257 / 1,024 \\
+    $d_{\text{model}}$ / Layers ($L$) / Heads ($H$) & 512 / 6 / 8 & 768 / 12 / 12 & 768 / 12 / 12 \\
+    MLP dim ($d_{\text{ff}}$) / Norm & 2,048 / Pre-RMSNorm & 3,072 / Pre-RMSNorm & 3,072 / Pre-LayerNorm \\
+    Bias / Dropout (Pre $\to$ SFT) & False / 0.1 & False / 0.0 $\to$ 0.05 & True / 0.1 \\
+    \midrule
+    Token embeddings (tied)      & 16,384,000   & 24,576,000    & 38,597,376 \\
+    Positional embeddings        & 262,144      & 786,432       & 786,432 \\
+    All $L$ Transformer blocks   & 18,880,512   & 84,953,088    & 85,054,464 \\
+    Final normalization          & 512          & 768           & 1,536 \\
+    \midrule
+    \textbf{Non-embedding params ($N_{\text{non-emb}}$)} & \textbf{18,881,024} & \textbf{84,953,856} & \textbf{85,056,000} \\
+    \textbf{Total unique params ($N$)} & \textbf{35,527,168} & \textbf{110,316,288} & \textbf{124,439,808} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Phase 0: Pre-Training Data, Methodology, and Empirical Results}
+\label{sec:pretraining}
+
+\subsection{Tokenization and Zero-JSONL Resumable FineWeb-2 Ingestion}
+
+We construct our French pre-training corpus from \texttt{HuggingFaceFW/fineweb-2}~\cite{penedo2024fineweb} (\texttt{fra\_Latn}, \texttt{train} split, 2,000,000 documents). Using HuggingFace's Rust-backed \texttt{tokenizers} library, we train a dedicated 32,000-token Byte-Level BPE tokenizer~\cite{sennrich2016bpe} (31,802 merges, \texttt{min\_frequency=2}, special tokens \texttt{<|endoftext|>} and \texttt{<|pad|>}) on 25,000 streamed documents, ensuring zero \texttt{<unk>} tokens across French diacritics and web formatting. Because $V \le 65{,}535$, token IDs are serialized as \texttt{np.uint16} (2~bytes/token, a $4\times$ storage and I/O reduction relative to \texttt{int64}).
+
+To bypass Apache Arrow's 32-bit string offset overflow ($>2\text{ GiB}$) and survive Colab VM preemptions, \texttt{scripts/prepare\_fineweb\_resumable.py} streams directly from HuggingFace Hub without writing intermediate JSONL files: it encodes documents in parallel Rust batches (\texttt{encode\_batch(4096)}), appends \texttt{<|endoftext|>} between documents, persists eight 250,000-document \texttt{uint16} shards atomically (\texttt{.tmp} + \texttt{os.replace()}) to Google Drive with live throughput/ETA telemetry, and assembles contiguous \texttt{train.bin} (99.0\%) and \texttt{val.bin} (1.0\%) files cached on local SSD for zero-copy \texttt{TokenMemmapDataset} loading.
+
+\subsection{Chinchilla Scaling, Optimization, and Hardware-Adaptive Execution}
+
+Under Chinchilla compute-optimal scaling ($D_{\text{opt}} \approx 20N$)~\cite{hoffmann2022chinchilla}, our 110.32M-parameter model reaches compute-optimality near $2.21\text{B}$ tokens. We trained for $T_{\text{total}} = 40{,}000$ steps at an invariant global batch size of 64 sequences $\times$ 1,024 tokens ($65{,}536$ tokens/step):
+\begin{equation}
+  D_{\text{total}} = 40{,}000 \times 65{,}536 = 2.621 \times 10^9\text{ tok} \;\; (D_{\text{total}}/N = 23.76), \quad C \approx 6 N D \approx 1.74\text{ EFLOPs}.
+\end{equation}
+Optimization uses fused CUDA \texttt{AdamW}~\cite{loshchilov2019adamw} ($\beta_1 = 0.9, \beta_2 = 0.95$, decoupled weight decay $\lambda = 0.1$ strictly on $\ge$2D tensors, $L_2$ grad clip $1.0$) with linear warmup ($T_w = 1{,}000$) to $\eta_{\max} = 3\times 10^{-4}$ and cosine decay to $\eta_{\min} = 3\times 10^{-5}$. Precision (\texttt{bf16}+TF32 on SM $\ge 8.0$, \texttt{fp16}+\texttt{GradScaler} on T4), \texttt{torch.compile()}, and micro-batch/accumulation ratios adapt automatically across A100/L4/T4 tiers (Table~\ref{tab:hparams}). Checkpoints are written atomically to Google Drive every 500 steps with \texttt{--resume auto}.
+
+\begin{table}[t]
+  \caption{Unified hyperparameters for Phase~0 (Pre-Training) and Phase~1 (SFT), together with the hardware-adaptive micro-batching matrix on Google Colab.}
+  \label{tab:hparams}
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lll}
+    \toprule
+    \textbf{Hyperparameter} & \textbf{Phase 0: Pre-Training} & \textbf{Phase 1: SFT Post-Training} \\
+    \midrule
+    Source dataset & FineWeb-2 (\texttt{fra\_Latn}, 2M docs) & \texttt{angeluriot/french\_instruct} (45k conv.) \\
+    Train / Val split & 99.0\% / 1.0\% ($\approx 2.62\text{B}$ tok seen) & 43,650 / 1,350 examples (97\% / 3\%) \\
+    Initialization & Random (GPT-2 depth-scaled) & \texttt{ckpt\_step\_39999.pt} weights (fresh optim.) \\
+    Loss objective & Standard next-token CE & Multi-turn assistant-only CE (\texttt{-100} mask) \\
+    Optimizer / Weight decay & Fused \texttt{AdamW} (0.9, 0.95) / 0.1 & Fused \texttt{AdamW} (0.9, 0.95) / 0.01 \\
+    Peak LR $\to$ Min LR & $3 \times 10^{-4} \to 3 \times 10^{-5}$ & $3 \times 10^{-5} \to 3 \times 10^{-6}$ ($10\times$ lower) \\
+    Schedule / Warmup & Linear + Cosine / 1,000 steps (2.5\%) & Linear + Cosine / 136 steps (5.0\%) \\
+    Total steps / Batch size & 40,000 steps / 64 seqs (65,536 tok) & 2,730 steps (2 ep.) / 32 seqs (dynamic pad) \\
+    Dropout / Grad clip & 0.0 / 1.0 & 0.05 / 1.0 \\
+    Compilation / Precision & \texttt{torch.compile()} / \texttt{bf16}+TF32 & \texttt{torch.compile(dynamic=True)} / \texttt{bf16}+TF32 \\
+    Eval / Save interval & 250 / 500 steps (atomic Drive) & 100 / 200 steps (atomic Drive) \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{0.55em}
+
+  \begin{tabular}{lccccc}
+    \toprule
+    \textbf{Colab GPU Tier} & \textbf{SM} & \textbf{Precision / Compile} & \textbf{Pretrain (B $\times$ Acc)} & \textbf{SFT (B $\times$ Acc)} & \textbf{Global Seqs} \\
+    \midrule
+    A100 (80\,GB) & 8.0 & \texttt{bf16}+TF32 / On  & $32 \times 2$ & $16 \times 2$ & 64 / 32 \\
+    A100 (40\,GB) & 8.0 & \texttt{bf16}+TF32 / On  & $16 \times 4$ & $16 \times 2$ & 64 / 32 \\
+    L4 (24\,GB)   & 8.9 & \texttt{bf16}+TF32 / On  & $8 \times 8$  & $8 \times 4$  & 64 / 32 \\
+    T4 (16\,GB)   & 7.5 & \texttt{fp16}+Scaler / Off & $4 \times 16$ & $4 \times 8$  & 64 / 32 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Empirical Pre-Training Results}
+
+The complete 40,000-step pre-training run executed on an NVIDIA A100-SXM4-40GB GPU (\texttt{batch\_size=16}, \texttt{grad\_accum=4}). The training log (\texttt{checkpoints/log.txt}) captures a live preemption recovery from \texttt{ckpt\_step\_4000.pt} through final completion at step 39,999 (\texttt{ckpt\_step\_39999.pt}):
+
+\begin{itemize}
+  \item \textbf{Wall-Clock Efficiency and MFU:} The 35,999-step resumed segment completed in \textbf{3.25~hours} (194.87~min; $\approx 3.61$~hours extrapolated for all 40,000 steps), sustaining a mean throughput of \textbf{184,292~tokens/s} (median 184,200~tokens/s, peak 188,856~tokens/s; mean step latency 355.6~ms). Using the exact PaLM per-token FLOP accounting~\cite{chowdhery2022palm}, $F_{\text{tok}} = 6 N_{\text{non-emb}} + 12 L d_{\text{model}} T = 622.97\text{ MFLOPs/token}$, this corresponds to $114.81\text{ TFLOP/s}$, or \textbf{36.8\% Model FLOPs Utilization (MFU)} against the A100's 312~TFLOP/s \texttt{bfloat16} peak (39.1\% under the $6N_{\text{total}}$ approximation)---high efficiency for a 110M-parameter model.
+  \item \textbf{Smooth Monotonic Convergence:} As shown in Figure~\ref{fig:curves} (left), validation cross-entropy decreases monotonically without loss spikes from \textbf{3.6316} (PPL~37.77) at step~4,250 to \textbf{3.0304} (PPL~\textbf{20.71}) at step~39,999, with final \texttt{train\_loss = 2.9350}. The final train--validation generalization gap is just \textbf{0.0954~nats}, confirming a well-calibrated data-to-parameter ratio.
+\end{itemize}
+
+\section{Phase 1: Supervised Fine-Tuning (SFT)}
+\label{sec:sft}
+
+To transform the base FineWeb-2 completion model into a French conversational assistant, we designed and executed Phase~1 of post-training (Supervised Fine-Tuning), guided by capacity-aware principles tailored to a 110M-parameter model (\texttt{docs/sft\_guide.md}).
+
+\subsection{Dataset Curation, Filtering, and Multi-Schema Normalization}
+
+Small models are highly susceptible to catastrophic forgetting when fine-tuned on noisy, overly long, or complex multi-step reasoning traces. We therefore selected \texttt{angeluriot/french\_instruct}, a 100\% French conversational and instruction corpus, and processed it through \texttt{llm/data/sft\_data.py} (\texttt{scripts/prepare\_sft\_data.py}) with strict quality gates:
+\begin{enumerate}
+  \item \textbf{Multi-schema parsing:} \texttt{extract\_messages()} normalizes chat schemas (\texttt{messages}, \texttt{conversations}, \texttt{conversation} with \texttt{text}/\texttt{value}/\texttt{content} keys and optional \texttt{context} mapped to a leading \texttt{system} turn) as well as single-turn instruction schemas, trimming trailing non-assistant turns.
+  \item \textbf{Strict context-length compliance:} Every formatted conversation is tokenized with the \emph{exact} pre-training \texttt{tokenizer.json}. Any example exceeding $T_{\max} = 1024$ tokens (including \texttt{<|endoftext|>}) is \emph{rejected rather than truncated}, preventing mid-sentence answer corruption.
+  \item \textbf{Response non-triviality and volume control:} Assistant turns totaling fewer than 10 tokens are discarded. Streaming with a 50,000-item shuffle buffer (\texttt{seed=42}), we collect 45,000 clean examples split 97\%/3\% into \textbf{43,650 training} and \textbf{1,350 validation} dialogues.
+\end{enumerate}
+
+\subsection{Zero-Vocabulary-Expansion Formatting, Multi-Turn Masking, and Dynamic Padding}
+
+\paragraph{Chat Template Without New Special Tokens.}
+Adding special chat tokens (e.g., \texttt{<|im\_start|>}) requires resizing $\mathbf{W}_e$ and initializing new embedding rows randomly, which destabilizes small models during short SFT runs. Instead, we preserve the exact 32,000-token pre-training vocabulary and apply a consistent plain-text template reusing the existing \texttt{<|endoftext|>} delimiter:
+\begin{center}
+  \texttt{\#\#\# Utilisateur :\textbackslash n\{user\_turn\}\textbackslash n\textbackslash n\#\#\# Assistant :\textbackslash n\{assistant\_turn\}<|endoftext|>}
+\end{center}
+In multi-turn dialogues, intermediate assistant turns are separated by \texttt{\textbackslash n\textbackslash n} and the final assistant turn terminates with \texttt{<|endoftext|>}, teaching \texttt{GPT.generate()} exactly when to halt.
+
+\paragraph{Multi-Turn Assistant-Only Loss Masking.}
+In \texttt{SFTDataset} (\texttt{llm/data/sft\_dataset.py}), each conversation is tokenized into a boolean loss mask $m_t \in \{0, 1\}$ that activates strictly on all assistant response tokens and the terminal \texttt{<|endoftext|>}, while masking system prompts, user turns, role headers (\texttt{\#\#\# Assistant :\textbackslash n}), and padding with PyTorch's \texttt{IGNORE\_INDEX = -100}. Because \texttt{GPT.forward()} already calls \texttt{F.cross\_entropy(..., ignore\_index=-100)}, zero changes to the model code are required:
+\begin{equation}
+  \mathcal{L}_{\text{SFT}}(\theta) = -\frac{1}{\sum_{t=1}^{T} m_t} \sum_{t=1}^{T} m_t \log P_\theta\!\left(x_{t+1} \mid x_{1:t}\right).
+\end{equation}
+
+\paragraph{Causal Right-Padding and \texttt{torch.compile(dynamic=True)}.}
+Because causal self-attention restricts position $t$ to attend only to positions $\le t$, right-padding shorter sequences with \texttt{<|pad|>} (and targets with \texttt{-100}) has \emph{zero} mathematical effect on valid token representations or gradients. To avoid wasting compute padding every batch to 1,024 while preventing \texttt{torch.compile} recompilation thrashing across variable batch lengths, \texttt{make\_sft\_collate\_fn()} dynamically rounds each batch's maximum length up to a multiple of 64 (capped at 1,024) and pairs it with \texttt{torch.compile(model, dynamic=True)} in \texttt{Trainer}.
+
+\paragraph{Fresh-Optimizer Transfer.}
+\texttt{scripts/train\_sft.py} loads exclusively \texttt{model\_state\_dict} and \texttt{model\_config} from \texttt{ckpt\_step\_39999.pt}, discards pre-training AdamW moments and step counters, overrides \texttt{dropout} from $0.0 \to 0.05$, and trains for 2 epochs (1,365 steps/epoch $\times 2 = 2{,}730$ steps) at $\eta_{\max} = 3\times 10^{-5}$ ($10\times$ lower than pre-training), $\eta_{\min} = 3\times 10^{-6}$, $\lambda = 0.01$, and effective batch size 32 ($16 \times 2$ on A100).
+
+\subsection{Empirical SFT Results}
+
+Figure~\ref{fig:curves} (right) and Table~\ref{tab:results} present the empirical SFT trajectory recorded in \texttt{checkpoints/sft\_log.txt} on an NVIDIA A100-SXM4-40GB GPU:
+\begin{itemize}
+  \item \textbf{Rapid Adaptation and Clean Convergence:} At step~0 (pre-trained checkpoint evaluated directly on masked French assistant responses), validation loss starts at \textbf{2.3148} (PPL~\textbf{10.12}). Across Epoch~1 (steps 0--1,365), validation loss drops sharply by $-0.366$~nats to \textbf{1.9492} (PPL~7.02). Throughout Epoch~2, validation loss continues to improve smoothly, reaching its minimum of \textbf{1.9168} (PPL~\textbf{6.80}) at step~2,600 and finishing at \textbf{1.9172} (PPL~\textbf{6.80}, \texttt{train\_loss = 1.8859}) at step~2,729---an overall \textbf{32.8\% perplexity reduction} with \emph{zero} overfitting rebound.
+  \item \textbf{Execution Efficiency:} Despite variable-length dialogue batches, dynamic 64-aligned padding plus \texttt{torch.compile(dynamic=True)} sustained \textbf{164,170~tokens/s} mean throughput (peak 190,979~tokens/s; median step latency 148.0~ms), completing the entire 2-epoch SFT run---including 29 evaluations and 14 atomic Drive checkpoints---in \textbf{9.58~minutes}.
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    % Left panel: Pre-training
+    \begin{axis}[
+      name=pretrain,
+      width=0.48\linewidth,
+      height=4.7cm,
+      title={\footnotesize\bfseries (a) Phase 0: Pre-Training (FineWeb-2, 2.62B tok)},
+      xlabel={\scriptsize Optimizer Step ($\times 10^3$)},
+      ylabel={\scriptsize Cross-Entropy Loss (nats)},
+      xmin=4, xmax=40,
+      ymin=2.85, ymax=3.75,
+      grid=major,
+      grid style={dashed, gray!25},
+      tick label style={font=\scriptsize},
+      legend style={font=\tiny, at={(0.98,0.98)}, anchor=north east, draw=gray!50, fill=white, fill opacity=0.85},
+      every axis title/.style={at={(0.5,1.03)}, anchor=south}
+    ]
+      \addplot[color=blue!35, line width=0.5pt] table[x=step, y=ema_loss] {data/pretrain_train.dat};
+      \addlegendentry{Train (EMA)}
+      \addplot[color=blue!75!black, line width=1.1pt] table[x=step, y=val_loss] {data/pretrain_eval.dat};
+      \addlegendentry{Val loss}
+      \node[anchor=south east, font=\tiny, text=blue!75!black] at (axis cs:39.8,3.06) {Final: 3.030 (PPL 20.71)};
+    \end{axis}
+
+    % Right panel: SFT
+    \begin{axis}[
+      at={(pretrain.east)},
+      anchor=west,
+      xshift=1.15cm,
+      width=0.48\linewidth,
+      height=4.7cm,
+      title={\footnotesize\bfseries (b) Phase 1: SFT (\texttt{french\_instruct}, 2 Epochs)},
+      xlabel={\scriptsize Optimizer Step},
+      ylabel={\scriptsize Masked Assistant Loss (nats)},
+      xmin=0, xmax=2730,
+      ymin=1.60, ymax=2.42,
+      grid=major,
+      grid style={dashed, gray!25},
+      tick label style={font=\scriptsize},
+      legend style={font=\tiny, at={(0.98,0.98)}, anchor=north east, draw=gray!50, fill=white, fill opacity=0.85},
+      every axis title/.style={at={(0.5,1.03)}, anchor=south}
+    ]
+      \addplot[color=teal!40, line width=0.5pt] table[x=step, y=ema_loss] {data/sft_train.dat};
+      \addlegendentry{Train (EMA)}
+      \addplot[color=teal!75!black, line width=1.1pt, mark=*, mark size=0.8pt] table[x=step, y=val_loss] {data/sft_eval.dat};
+      \addlegendentry{Val loss}
+      % Epoch 1 vertical marker
+      \draw[dashed, red!65!black, line width=0.7pt] (axis cs:1365,1.60) -- (axis cs:1365,2.42);
+      \node[anchor=north west, font=\tiny, text=red!65!black] at (axis cs:1380,2.39) {Epoch 1};
+      \node[anchor=south east, font=\tiny, text=teal!75!black] at (axis cs:2700,1.95) {Best: 1.917 (PPL 6.80)};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Empirical training (EMA) and validation loss trajectories extracted directly from \texttt{checkpoints/log.txt} and \texttt{checkpoints/sft\_log.txt} on NVIDIA A100-SXM4-40GB. (a)~Phase~0 pre-training converges monotonically from step~4,250 to step~39,999 (\texttt{val\_loss = 3.0304}, PPL~20.71). (b)~Phase~1 SFT rapidly adapts in Epoch~1 and stabilizes cleanly through Epoch~2 (\texttt{val\_loss = 1.9168} best / \texttt{1.9172} final, PPL~6.80) with no overfitting.}
+  \label{fig:curves}
+\end{figure}
+
+\begin{table}[t]
+  \caption{Quantitative empirical summary of Phase~0 (Pre-Training) and Phase~1 (SFT) on NVIDIA A100-SXM4-40GB.}
+  \label{tab:results}
+  \centering
+  \footnotesize
+  \begin{tabular}{lcc}
+    \toprule
+    \textbf{Metric} & \textbf{Phase 0: Pre-Training} & \textbf{Phase 1: SFT} \\
+    \midrule
+    Final checkpoint          & \texttt{ckpt\_step\_39999.pt} & \texttt{ckpt\_step\_2729.pt} \\
+    Logged wall-clock time    & 3.25\,h (36k steps; $\approx$3.61\,h total) & 9.58\,min (full 2 epochs) \\
+    Mean / Peak throughput    & 184,292 / 188,856 tok/s & 164,170 / 190,979 tok/s \\
+    Median step latency       & 356.0\,ms & 148.0\,ms \\
+    Exact PaLM MFU (A100 40G) & 36.8\% (39.1\% via $6N$) & --- (variable dynamic pad) \\
+    Initial logged \texttt{val\_loss} (PPL) & 3.6316 (37.77) {\scriptsize [step 4,250]} & 2.3148 (10.12) {\scriptsize [step 0]} \\
+    Best \texttt{val\_loss} (PPL)   & \textbf{3.0304 (20.71)} {\scriptsize [step 39,999]} & \textbf{1.9168 (6.80)} {\scriptsize [step 2,600]} \\
+    Final \texttt{val\_loss} (PPL)  & 3.0304 (20.71) & 1.9172 (6.80) \\
+    Final \texttt{train\_loss}      & 2.9350 & 1.8859 \\
+    Final generalization gap  & 0.0954 nats & 0.0313 nats \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{System Pipeline, Engineering Evolution, and Verification}
+\label{sec:engineering}
+
+Figure~\ref{fig:pipeline} depicts the unified, two-stage autonomous cloud workflow orchestrated through \texttt{notebooks/colab\_pretrain.ipynb} and \texttt{notebooks/colab\_sft.ipynb}, which sync directly from GitHub, cache datasets on local Colab SSD, and persist all shards, tokenizers, and atomic checkpoints to Google Drive.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}[
+    node distance=0.45cm and 0.50cm,
+    stage/.style={rectangle, draw=black!75, rounded corners=3pt, minimum width=2.35cm, minimum height=0.98cm, align=center, font=\scriptsize},
+    p0/.style={stage, fill=blue!7},
+    drive/.style={stage, fill=yellow!12},
+    p1/.style={stage, fill=teal!10},
+    arr/.style={-{Stealth[length=2.0mm]}, semithick, draw=black!80}
+  ]
+    % Top row: Phase 0 Pre-training
+    \node[p0] (fw) {\textbf{FineWeb-2} (\texttt{fra\_Latn})\\2M docs streaming\\8$\times$250k \texttt{uint16} shards};
+    \node[drive, right=0.55cm of fw] (drv) {\textbf{Google Drive}\\Tokenizer (32k BPE)\\Shards + Atomic Ckpts};
+    \node[p0, right=0.55cm of drv] (pt) {\textbf{Phase 0: Pre-Training}\\40k steps (2.62B tok)\\\texttt{val\_loss = 3.0304}};
+
+    % Bottom row: Phase 1 SFT
+    \node[p1, below=0.65cm of fw] (fi) {\textbf{\texttt{french\_instruct}}\\45k filtered convs\\($\le 1024$ tok, $\ge 10$ resp)};
+    \node[p1, right=0.55cm of fi] (sftd) {\textbf{\texttt{SFTDataset}}\\Multi-turn \texttt{-100} mask\\Dynamic 64-pad};
+    \node[p1, right=0.55cm of sftd] (sft) {\textbf{Phase 1: SFT}\\2,730 steps (2 ep.)\\\texttt{val\_loss = 1.9172}};
+
+    \draw[arr] (fw) -- (drv);
+    \draw[arr] (drv) -- (pt);
+    \draw[arr] (pt.west) ++(0,-0.25) -- node[below, font=\tiny] {\texttt{ckpt\_39999}} ([yshift=-0.25cm]drv.east);
+
+    \draw[arr] (fi) -- (sftd);
+    \draw[arr] (sftd) -- (sft);
+    \draw[arr] (drv.south) -- node[right, font=\tiny, align=left] {\texttt{tokenizer.json}} (sftd.north);
+    \draw[arr, dashed] (pt.south) -- node[right, font=\tiny, align=left] {Weights only\\(fresh optim.)} (sft.north);
+  \end{tikzpicture}
+  \caption{Unified two-stage cloud pipeline spanning Phase~0 (FineWeb-2 pre-training) and Phase~1 (SFT post-training), anchored by Google Drive persistence and zero-vocabulary-expansion weight transfer.}
+  \label{fig:pipeline}
+\end{figure}
+
+\subsection{GitHub Engineering History and Software Verification}
+
+Table~\ref{tab:commits} records all ten commits on \texttt{gauthierstrich/large\_language\_model} (\texttt{main}), tracing the progression from initial Transformer implementation through large-corpus systems fixes to the full SFT post-training stack. Code quality is enforced via \texttt{ruff} (80-character lines, Google docstrings, strict import ordering) and a \textbf{44-test \texttt{pytest} suite} across 12 modules covering \texttt{RMSNorm}, causal attention masking invariance, weight tying, depth-scaled init, LR schedules, atomic checkpointing/pruning, BPE/memmap splitting, and SFT multi-turn loss masking, dynamic padding, and \texttt{angeluriot/french\_instruct} schema parsing (\texttt{tests/test\_sft.py}).
+
+\begin{table}[t]
+  \caption{Complete 10-commit engineering progression on \texttt{gauthierstrich/large\_language\_model} (\texttt{main}).}
+  \label{tab:commits}
+  \centering
+  \footnotesize
+  \begin{tabular}{cl>{\raggedright\arraybackslash}p{10.3cm}}
+    \toprule
+    \textbf{\#} & \textbf{Commit} & \textbf{Engineering Milestone \& Systems Resolution} \\
+    \midrule
+    1  & \texttt{f84f81e} & Initial GPT architecture (\texttt{RMSNorm}, causal SDPA, GELU MLP), data/training loop, Colab notebook, and unit test scaffold (39 files, 2,515 LOC). \\
+    2  & \texttt{ee34fde} & Optimized \texttt{TokenMemmapDataset}; added autoregressive \texttt{GPT.generate()} and \texttt{scripts/generate.py} CLI. \\
+    3  & \texttt{c69881f} & Added \texttt{gpt2} (110.3M) preset, \texttt{torch.compile()}, fused \texttt{AdamW}, and turnkey A100 Colab notebook. \\
+    4  & \texttt{75d1888} & Resolved Apache Arrow 32-bit string overflow ($>2\text{ GiB}$) via direct JSONL streaming. \\
+    5  & \texttt{c5d2b07} & Eliminated tokenization bottleneck via capped BPE doc sampling and Rust multi-threaded \texttt{encode\_batch()}. \\
+    6  & \texttt{6227db3} & Hardened training with atomic Drive checkpoints (\texttt{os.replace}), checkpoint pruning, SM $\ge 8.0$ compile gating, and GPU-adaptive batching. \\
+    7  & \texttt{95746fd} & Replaced monolithic extraction with zero-JSONL resumable sharded FineWeb-2 streaming (\texttt{prepare\_fineweb\_resumable.py}) and live ETA. \\
+    8  & \texttt{0e4e550} & Implemented complete SFT post-training stack (\texttt{sft\_data.py}, \texttt{sft\_dataset.py}, \texttt{train\_sft.py}, \texttt{colab\_sft.ipynb}, \texttt{docs/sft\_guide.md}, \texttt{tests/test\_sft.py}), \texttt{torch.compile(dynamic=True)}, live ETA in \texttt{Trainer}, and consolidated Colab orchestration onto autonomous notebooks. \\
+    9  & \texttt{2f81ea7} & Switched default SFT corpus to \texttt{angeluriot/french\_instruct} (100\% French, standard \texttt{train} split). \\
+    10 & \texttt{76388b3} & Extended \texttt{extract\_messages()} and unit tests for \texttt{conversation}/\texttt{text}/\texttt{context} schema support. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Limitations and Roadmap (Post-Training Phase 2)}
+\label{sec:roadmap}
+
+While both pre-training and SFT converged cleanly with strong validation metrics, three clear next steps remain for Version~3 of this project:
+\begin{enumerate}
+  \item \textbf{Standardized Evaluation Suite:} Conduct quantitative zero-/few-shot evaluations comparing \texttt{ckpt\_step\_39999.pt} (base) vs.\ \texttt{ckpt\_step\_2729.pt} (SFT) on French benchmarks (French ARC, HellaSwag, MMLU) alongside systematic qualitative evaluation across the 20--30 fixed French instruction prompts defined in \texttt{docs/sft\_guide.md} (factuality, summarization, short drafting, and proper \texttt{<|endoftext|>} termination).
+  \item \textbf{Post-Training Phase 2 (Preference Alignment):} Apply Direct Preference Optimization (DPO)~\cite{rafailov2023dpo} or Group Relative Policy Optimization (GRPO)~\cite{shao2024grpo} using French preference pairs (e.g., \texttt{OpenLLM-France/Luciole-PostTraining-Dataset-1.1} \texttt{dpo\_instruct} or RLAIF / LLM-as-a-Judge feedback).
+  \item \textbf{Architectural Scaling:} Replace absolute positional embeddings with Rotary Position Embeddings (RoPE) to lift the strict 1,024-token context ceiling, adopt SwiGLU feed-forward layers, and investigate sparse Mixture-of-Experts (MoE) blocks.
+\end{enumerate}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We have documented the complete design, engineering, and empirical execution of a 110.32M-parameter French decoder-only Transformer through both pre-training and Supervised Fine-Tuning. Pre-trained from scratch on 2.62B French FineWeb-2 tokens at 36.8\% PaLM MFU on a single A100-40GB GPU (\texttt{val\_loss = 3.0304}, PPL~20.71) and subsequently fine-tuned on 45,000 filtered French conversations in under 10~minutes (\texttt{val\_loss = 1.9172}, PPL~6.80, $-32.8\%$ perplexity reduction without overfitting), the project establishes a clean, reproducible foundation for Phase~2 preference alignment (DPO/GRPO) and downstream French benchmark evaluation.
+
+\section*{References}
+\medskip
+\small
+
+\begin{thebibliography}{99}
+
+\bibitem{vaswani2017attention}
+Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones, L., Gomez, A.~N., Kaiser, {\L}., \& Polosukhin, I.\ (2017) Attention is all you need. In {\it Advances in Neural Information Processing Systems (NeurIPS) 30}, pp.\ 5998--6008.
+
+\bibitem{radford2019language}
+Radford, A., Wu, J., Child, R., Luan, D., Amodei, D., \& Sutskever, I.\ (2019) Language models are unsupervised multitask learners. {\it OpenAI Technical Report}.
+
+\bibitem{zhang2019rmsnorm}
+Zhang, B.\ \& Sennrich, R.\ (2019) Root mean square layer normalization. In {\it Advances in Neural Information Processing Systems (NeurIPS) 32}.
+
+\bibitem{xiong2020prenorm}
+Xiong, R., Yang, Y., He, D., Zheng, K., Zheng, S., Xing, C., Zhang, H., Lan, Y., Wang, L., \& Liu, T.-Y.\ (2020) On layer normalization in the transformer architecture. In {\it International Conference on Machine Learning (ICML)}, pp.\ 10524--10533.
+
+\bibitem{dao2022flashattention}
+Dao, T., Fu, D.~Y., Ermon, S., Rudra, A., \& R{\'e}, C.\ (2022) FlashAttention: Fast and memory-efficient exact attention with IO-awareness. In {\it Advances in Neural Information Processing Systems (NeurIPS) 35}.
+
+\bibitem{hendrycks2016gelu}
+Hendrycks, D.\ \& Gimpel, K.\ (2016) Gaussian error linear units (GELUs). {\it arXiv preprint arXiv:1606.08415}.
+
+\bibitem{press2017tying}
+Press, O.\ \& Wolf, L.\ (2017) Using the output embedding to improve language models. In {\it Proceedings of EACL}, pp.\ 157--163.
+
+\bibitem{sennrich2016bpe}
+Sennrich, R., Haddow, B., \& Birch, A.\ (2016) Neural machine translation of rare words with subword units. In {\it Proceedings of ACL}, pp.\ 1715--1725.
+
+\bibitem{loshchilov2019adamw}
+Loshchilov, I.\ \& Hutter, F.\ (2019) Decoupled weight decay regularization. In {\it International Conference on Learning Representations (ICLR)}.
+
+\bibitem{hoffmann2022chinchilla}
+Hoffmann, J., Borgeaud, S., Mensch, A., Buchatskaya, E., Cai, T., Rutherford, E., de Las Casas, D., Hendricks, L.~A., Welbl, J., Clark, A., et al.\ (2022) Training compute-optimal large language models. In {\it Advances in Neural Information Processing Systems (NeurIPS) 35}.
+
+\bibitem{chowdhery2022palm}
+Chowdhery, A., Narang, S., Devlin, J., Bosma, M., Mishra, G., Roberts, A., Barham, P., Chung, H.~W., Sutton, C., Gehrmann, S., et al.\ (2022) PaLM: Scaling language modeling with pathways. {\it Journal of Machine Learning Research}, 24(240):1--113.
+
+\bibitem{ouyang2022instructgpt}
+Ouyang, L., Wu, J., Jiang, X., Almeida, D., Wainwright, C., Mishkin, P., Zhang, C., Agarwal, S., Slama, K., Ray, A., et al.\ (2022) Training language models to follow instructions with human feedback. In {\it Advances in Neural Information Processing Systems (NeurIPS) 35}.
+
+\bibitem{penedo2024fineweb}
+Penedo, G., Kydl{\'i}{\v{c}}ek, H., Ben Allal, L., Lozhkov, A., Mitchell, M., Raffel, C., von Werra, L., \& Wolf, T.\ (2024) The FineWeb datasets: Decanting the web for the finest text data at scale. In {\it Advances in Neural Information Processing Systems (NeurIPS) 37}.
+
+\bibitem{rafailov2023dpo}
+Rafailov, R., Sharma, A., Mitchell, E., Manning, C.~D., Ermon, S., \& Finn, C.\ (2023) Direct preference optimization: Your language model is secretly a reward model. In {\it Advances in Neural Information Processing Systems (NeurIPS) 36}.
+
+\bibitem{shao2024grpo}
+Shao, Z., Wang, P., Zhu, Q., Xu, R., Song, J., Bi, X., Zhang, H., Zhang, M., Li, Y.~K., Wu, Y., \& Guo, D.\ (2024) DeepSeekMath: Pushing the limits of mathematical reasoning in open language models. {\it arXiv preprint arXiv:2402.03300}.
+
+\end{thebibliography}
+
+\end{document}

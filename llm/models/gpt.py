@@ -109,6 +109,8 @@ class GPT(nn.Module):
         max_new_tokens: int,
         temperature: float = 1.0,
         top_k: int | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float = 1.0,
         eos_token_id: int | None = None,
     ) -> torch.Tensor:
         """Autoregressively generates new token IDs from a conditioning prompt.
@@ -119,6 +121,10 @@ class GPT(nn.Module):
             temperature: Sampling temperature (`> 0.0`). Lower values make
                 output more deterministic; `0.0` uses greedy decoding.
             top_k: Optional top-k filtering before sampling.
+            top_p: Optional nucleus (top-p) cumulative probability threshold in
+                `(0.0, 1.0]`.
+            repetition_penalty: Penalty factor (`>= 1.0`) applied to logits of
+                tokens already present in the sequence (`1.0` disables it).
             eos_token_id: Optional token ID that stops generation early when
                 all sequences in the batch emit it.
 
@@ -134,6 +140,12 @@ class GPT(nn.Module):
             raise ValueError(
                 f"temperature must be non-negative, got {temperature}."
             )
+        if top_p is not None and not (0.0 < top_p <= 1.0):
+            raise ValueError(f"top_p must be in (0.0, 1.0], got {top_p}.")
+        if repetition_penalty < 1.0:
+            raise ValueError(
+                f"repetition_penalty must be >= 1.0, got {repetition_penalty}."
+            )
 
         was_training = self.training
         self.eval()
@@ -142,6 +154,15 @@ class GPT(nn.Module):
                 idx_cond = idx[:, -self.config.context_length :]
                 logits, _ = self(idx_cond)
                 next_logits = logits[:, -1, :]
+
+                if repetition_penalty > 1.0:
+                    score = torch.gather(next_logits, 1, idx_cond)
+                    score = torch.where(
+                        score < 0,
+                        score * repetition_penalty,
+                        score / repetition_penalty,
+                    )
+                    next_logits = next_logits.scatter(1, idx_cond, score)
 
                 if temperature == 0.0:
                     next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
@@ -153,6 +174,24 @@ class GPT(nn.Module):
                         threshold = top_vals[:, [-1]]
                         scaled_logits = scaled_logits.masked_fill(
                             scaled_logits < threshold, float("-inf")
+                        )
+                    if top_p is not None and top_p < 1.0:
+                        sorted_logits, sorted_indices = torch.sort(
+                            scaled_logits, descending=True
+                        )
+                        cumulative_probs = torch.cumsum(
+                            F.softmax(sorted_logits, dim=-1), dim=-1
+                        )
+                        sorted_indices_to_remove = cumulative_probs > top_p
+                        sorted_indices_to_remove[:, 1:] = (
+                            sorted_indices_to_remove[:, :-1].clone()
+                        )
+                        sorted_indices_to_remove[:, 0] = False
+                        indices_to_remove = sorted_indices_to_remove.scatter(
+                            1, sorted_indices, sorted_indices_to_remove
+                        )
+                        scaled_logits = scaled_logits.masked_fill(
+                            indices_to_remove, float("-inf")
                         )
                     probs = F.softmax(scaled_logits, dim=-1)
                     next_token = torch.multinomial(probs, num_samples=1)

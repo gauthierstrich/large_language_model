@@ -8,6 +8,8 @@ from pathlib import Path
 from tokenizers import Tokenizer
 import torch
 
+from llm.data.sft_data import ASSISTANT_HEADER
+from llm.data.sft_data import USER_HEADER
 from llm.data.tokenizer import EOS_TOKEN
 from llm.models.config import GPTConfig
 from llm.models.gpt import GPT
@@ -57,6 +59,23 @@ def _parse_args() -> argparse.Namespace:
         help="Top-k sampling cutoff (0 disables top-k).",
     )
     parser.add_argument(
+        "--top-p",
+        type=float,
+        default=0.9,
+        help="Nucleus (top-p) sampling threshold in (0, 1] (1.0 disables top-p).",
+    )
+    parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=1.15,
+        help="Repetition penalty >= 1.0 (1.0 disables it).",
+    )
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="Wrap --prompt with the SFT chat template (Utilisateur / Assistant).",
+    )
+    parser.add_argument(
         "--device",
         type=str,
         default="auto",
@@ -95,20 +114,31 @@ def main() -> None:
         tokenizer = tokenizer.compile()
     eos_id = tokenizer.token_to_id(EOS_TOKEN)
 
-    encoded = tokenizer.encode(args.prompt)
+    prompt_text = args.prompt
+    if args.chat:
+        prompt_text = f"{USER_HEADER}{prompt_text}\n\n{ASSISTANT_HEADER}"
+
+    encoded = tokenizer.encode(prompt_text)
     if not encoded.ids:
         raise ValueError("Prompt encoded to zero tokens.")
 
     idx = torch.tensor([encoded.ids], dtype=torch.long, device=device)
     top_k = args.top_k if args.top_k > 0 else None
+    top_p = args.top_p if args.top_p < 1.0 else None
     output_ids = model.generate(
         idx,
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
         top_k=top_k,
+        top_p=top_p,
+        repetition_penalty=args.repetition_penalty,
         eos_token_id=eos_id,
     )
-    print(tokenizer.decode(output_ids[0].tolist()))
+    if args.chat:
+        generated_ids = output_ids[0, len(encoded.ids) :].tolist()
+        print(tokenizer.decode(generated_ids))
+    else:
+        print(tokenizer.decode(output_ids[0].tolist()))
 
 
 if __name__ == "__main__":
