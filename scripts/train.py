@@ -179,7 +179,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ce-chunk-size",
         type=int,
-        default=1024,
+        default=4096,
         help="Token chunk size for chunked LM-head cross-entropy loss.",
     )
     parser.add_argument(
@@ -240,18 +240,22 @@ def main() -> None:
     train_dataset = TokenMemmapDataset(args.train_bin, gpt_config.context_length)
     val_dataset = TokenMemmapDataset(args.val_bin, gpt_config.context_length)
 
+    persistent_workers = args.num_workers > 0
     train_loader = DataLoader(
         train_dataset,
         batch_size=train_config.batch_size,
         shuffle=True,
+        drop_last=len(train_dataset) >= train_config.batch_size,
         num_workers=args.num_workers,
         pin_memory=pin_memory,
+        persistent_workers=persistent_workers,
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=train_config.batch_size,
         num_workers=args.num_workers,
         pin_memory=pin_memory,
+        persistent_workers=persistent_workers,
     )
 
     model = GPT(gpt_config)

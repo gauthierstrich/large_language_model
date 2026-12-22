@@ -100,6 +100,21 @@ class MoETest(unittest.TestCase):
         self.assertEqual(y.dtype, torch.bfloat16)
         self.assertEqual(aux_loss.dtype, torch.float32)
 
+    def test_load_balancing_loss_matches_one_hot_reference(self) -> None:
+        """Verifies bincount-based aux loss matches the one-hot formulation."""
+        router = self.moe.router
+        full_probs = torch.softmax(torch.randn(2, 8, self.config.n_experts), dim=-1)
+        _, top_k_indices = torch.topk(full_probs, k=self.config.top_k, dim=-1)
+
+        actual = router._compute_load_balancing_loss(full_probs, top_k_indices)
+        one_hot = torch.nn.functional.one_hot(
+            top_k_indices.reshape(-1), num_classes=self.config.n_experts
+        ).float()
+        expected = self.config.n_experts * torch.sum(
+            one_hot.mean(dim=0) * full_probs.reshape(-1, self.config.n_experts).mean(dim=0)
+        )
+        torch.testing.assert_close(actual, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

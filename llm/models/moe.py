@@ -113,10 +113,9 @@ class Router(nn.Module):
         mean_probs = full_probs.reshape(-1, self.n_experts).mean(dim=0)
 
         # f_i: fraction of token-to-expert assignments routed to each expert.
-        expert_mask = F.one_hot(
-            top_k_indices.reshape(-1), num_classes=self.n_experts
-        ).float()
-        token_fraction = expert_mask.mean(dim=0)
+        flat_indices = top_k_indices.reshape(-1)
+        counts = torch.bincount(flat_indices, minlength=self.n_experts)
+        token_fraction = counts.float() / flat_indices.numel()
 
         return self.n_experts * torch.sum(token_fraction * mean_probs)
 
@@ -198,7 +197,8 @@ class MoELayer(nn.Module):
         indices_flat = routing.indices.reshape(-1)
 
         # Group all (token, k) assignments by expert in a single sort pass.
-        order = torch.argsort(indices_flat, stable=True)
+        # Within-expert order does not affect the per-token MLP or index_add_.
+        order = torch.argsort(indices_flat, stable=False)
         sorted_token_ids = order // self.top_k
         sorted_weights = weights_flat[order].unsqueeze(-1)
         sorted_x = x_flat[sorted_token_ids]

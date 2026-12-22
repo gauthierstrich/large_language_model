@@ -54,15 +54,13 @@ def apply_rotary_emb(
         Rotated tensor of shape `(B, H, T, D_h)` with the same dtype as `x`.
     """
     half = x.shape[-1] // 2
-    x_float = x.float()
-    x1 = x_float[..., :half]
-    x2 = x_float[..., half:]
+    x1 = x[..., :half]
+    x2 = x[..., half:]
 
-    cos_view = cos.unsqueeze(0).unsqueeze(0)
-    sin_view = sin.unsqueeze(0).unsqueeze(0)
+    cos_view = cos.to(x.dtype).unsqueeze(0).unsqueeze(0)
+    sin_view = sin.to(x.dtype).unsqueeze(0).unsqueeze(0)
 
-    out = torch.cat(
+    return torch.cat(
         (x1 * cos_view - x2 * sin_view, x2 * cos_view + x1 * sin_view),
         dim=-1,
     )
-    return out.to(x.dtype)

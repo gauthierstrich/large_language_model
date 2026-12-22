@@ -56,7 +56,7 @@ class TrainConfig:
     device: str = "auto"
     dtype: str = "auto"
     gradient_checkpointing: bool = False
-    cross_entropy_chunk_size: int = 1024
+    cross_entropy_chunk_size: int = 4096
 
     def __post_init__(self) -> None:
         if self.batch_size <= 0:

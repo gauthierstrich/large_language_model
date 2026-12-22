@@ -82,7 +82,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--compile",
         action="store_true",
-        help="Enable torch.compile(dynamic=True) on CUDA SM >= 8.0.",
+        help="Enable torch.compile() on CUDA SM >= 8.0.",
     )
     parser.add_argument(
         "--gradient-checkpointing",
@@ -92,7 +92,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ce-chunk-size",
         type=int,
-        default=1024,
+        default=4096,
         help="Token chunk size for chunked cross-entropy.",
     )
     parser.add_argument(
@@ -153,7 +153,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, object]:
     if args.compile and device.type == "cuda":
         major, _ = torch.cuda.get_device_capability(device)
         if major >= 8:
-            model = torch.compile(raw_model, dynamic=True)  # type: ignore[assignment]
+            model = torch.compile(raw_model)  # type: ignore[assignment]
 
     train_config = TrainConfig(
         batch_size=args.batch_size,

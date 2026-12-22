@@ -118,9 +118,9 @@ class Trainer:
         if compile_model and self.device.type == "cuda":
             major, _ = torch.cuda.get_device_capability(self.device)
             if major >= 8:
-                logger.info("Compiling model with torch.compile(dynamic=True)...")
+                logger.info("Compiling model with torch.compile()...")
                 self.model: nn.Module = torch.compile(  # type: ignore[assignment]
-                    self.raw_model, dynamic=True
+                    self.raw_model
                 )
             else:
                 logger.warning(
