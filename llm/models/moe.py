@@ -166,13 +166,17 @@ class MoELayer(nn.Module):
         nn.init.normal_(self.w_down, mean=0.0, std=0.02)
 
     @staticmethod
-    def _can_use_grouped_mm(x: torch.Tensor) -> bool:
-        """Returns True if `torch._grouped_mm` is supported for `x`."""
-        return (
-            x.is_cuda
-            and x.dtype in (torch.bfloat16, torch.float16)
-            and hasattr(torch, "_grouped_mm")
-        )
+    def _grouped_mm_dtype(x: torch.Tensor) -> torch.dtype | None:
+        """Returns the target dtype for `torch._grouped_mm`, or None if unsupported."""
+        if not x.is_cuda or not hasattr(torch, "_grouped_mm"):
+            return None
+        if x.dtype in (torch.bfloat16, torch.float16):
+            return x.dtype
+        if torch.is_autocast_enabled("cuda"):
+            ac_dtype = torch.get_autocast_dtype("cuda")
+            if ac_dtype in (torch.bfloat16, torch.float16):
+                return ac_dtype
+        return None
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Applies sparse Top-K Mixture-of-Experts routing and computation.
@@ -201,22 +205,28 @@ class MoELayer(nn.Module):
 
         counts = torch.bincount(indices_flat, minlength=self.n_experts)
 
-        if self._can_use_grouped_mm(sorted_x):
+        mm_dtype = self._grouped_mm_dtype(sorted_x)
+        if mm_dtype is not None:
             # Zero host-sync GPU grouped GEMM path (full torch.compile support).
             offs = counts.cumsum(0, dtype=torch.int32)
+            sorted_x_mm = sorted_x.to(mm_dtype)
             gate_up = torch._grouped_mm(
-                sorted_x, self.w_gate_up.to(sorted_x.dtype), offs=offs
+                sorted_x_mm, self.w_gate_up.to(mm_dtype), offs=offs
             )
             gate, up = gate_up.chunk(2, dim=-1)
             hidden = F.silu(gate) * up
             expert_out = self.dropout(
                 torch._grouped_mm(
-                    hidden, self.w_down.to(sorted_x.dtype), offs=offs
+                    hidden, self.w_down.to(mm_dtype), offs=offs
                 )
             )
-            output = torch.zeros_like(x_flat)
-            output.index_add_(0, sorted_token_ids, expert_out * sorted_weights)
-            return output.reshape(batch_size, seq_len, d_model), routing.aux_loss
+            output = torch.zeros(
+                x_flat.shape, device=x_flat.device, dtype=expert_out.dtype
+            )
+            output.index_add_(
+                0, sorted_token_ids, expert_out * sorted_weights.to(mm_dtype)
+            )
+            return output.to(x.dtype).reshape(batch_size, seq_len, d_model), routing.aux_loss
 
         # Portable fallback for CPU, MPS, or float32 using fused 3D weights.
         expert_counts = counts.tolist()
