@@ -147,10 +147,9 @@ class GPT(nn.Module):
                 f"context_length ({self.config.context_length})."
             )
 
-        cos = self.rope_cos[:seq_len]
-        sin = self.rope_sin[:seq_len]
-
         x = self.emb_dropout(self.token_emb(idx))
+        cos = self.rope_cos[:seq_len].to(x.dtype)
+        sin = self.rope_sin[:seq_len].to(x.dtype)
 
         aux_losses: list[torch.Tensor] = []
         use_ckpt = self.gradient_checkpointing and self.training

@@ -57,8 +57,8 @@ def apply_rotary_emb(
     x1 = x[..., :half]
     x2 = x[..., half:]
 
-    cos_view = cos.to(x.dtype).unsqueeze(0).unsqueeze(0)
-    sin_view = sin.to(x.dtype).unsqueeze(0).unsqueeze(0)
+    cos_view = (cos if cos.dtype == x.dtype else cos.to(x.dtype)).unsqueeze(0).unsqueeze(0)
+    sin_view = (sin if sin.dtype == x.dtype else sin.to(x.dtype)).unsqueeze(0).unsqueeze(0)
 
     return torch.cat(
         (x1 * cos_view - x2 * sin_view, x2 * cos_view + x1 * sin_view),

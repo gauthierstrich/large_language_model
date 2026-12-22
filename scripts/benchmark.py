@@ -14,6 +14,7 @@ from llm.data.dataset import load_token_memmap
 from llm.data.dataset import sample_batch
 from llm.models.config import GPTConfig
 from llm.models.gpt import GPT
+from llm.progress import make_progress
 from llm.training.config import TrainConfig
 from llm.training.device import resolve_device_and_dtype
 from llm.training.trainer import configure_optimizer
@@ -182,40 +183,57 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, object]:
 
     elapsed_total = 0.0
     last_loss = 0.0
-    for step in range(total_steps):
-        if step == args.warmup_steps:
-            _sync(device)
-            t0 = time.perf_counter()
+    t0 = time.perf_counter()
+    with make_progress(
+        total=total_steps,
+        desc="Benchmark",
+        unit="step",
+    ) as pbar:
+        for step in range(total_steps):
+            if step == args.warmup_steps:
+                _sync(device)
+                t0 = time.perf_counter()
 
-        for _ in range(args.grad_accum):
-            x, y = _get_batch(
-                data,
-                gpt_config.vocab_size,
-                args.batch_size,
-                gpt_config.context_length,
-                device,
-            )
-            with torch.amp.autocast(
-                device_type=device.type,
-                dtype=dtype,
-                enabled=use_autocast,
-            ):
-                _, loss = model(
-                    x,
-                    y,
-                    return_logits=return_logits,
-                    cross_entropy_chunk_size=args.ce_chunk_size,
+            step_start = time.perf_counter()
+            for _ in range(args.grad_accum):
+                x, y = _get_batch(
+                    data,
+                    gpt_config.vocab_size,
+                    args.batch_size,
+                    gpt_config.context_length,
+                    device,
                 )
-                assert loss is not None
-                loss = loss / args.grad_accum
-            last_loss = loss.detach()
-            scaler.scale(loss).backward()
+                with torch.amp.autocast(
+                    device_type=device.type,
+                    dtype=dtype,
+                    enabled=use_autocast,
+                ):
+                    _, loss = model(
+                        x,
+                        y,
+                        return_logits=return_logits,
+                        cross_entropy_chunk_size=args.ce_chunk_size,
+                    )
+                    assert loss is not None
+                    loss = loss / args.grad_accum
+                last_loss = loss.detach()
+                scaler.scale(loss).backward()
 
-        scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-        scaler.step(optimizer)
-        scaler.update()
-        optimizer.zero_grad(set_to_none=True)
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+
+            step_elapsed = max(time.perf_counter() - step_start, 1e-6)
+            phase = "warmup" if step < args.warmup_steps else "bench"
+            pbar.update(1)
+            pbar.set_postfix(
+                phase=phase,
+                ms=f"{step_elapsed*1000:.0f}",
+                tok_s=f"{tokens_per_step/step_elapsed:,.0f}",
+                refresh=False,
+            )
 
     _sync(device)
     elapsed_total = max(time.perf_counter() - t0, 1e-6)
@@ -233,6 +251,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, object]:
         if device.type == "cuda"
         else device.type.upper()
     )
+    est_hours_5_9b = (5.9e9 / max(tok_per_sec, 1e-6)) / 3600.0
     results: dict[str, object] = {
         "hardware": hw_name,
         "dtype": str(dtype).replace("torch.", ""),
@@ -242,6 +261,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, object]:
         "context_length": gpt_config.context_length,
         "batch_size": args.batch_size,
         "grad_accum": args.grad_accum,
+        "tokens_per_step": tokens_per_step,
         "compile": args.compile,
         "gradient_checkpointing": args.gradient_checkpointing,
         "chunked_ce": not return_logits,
@@ -251,16 +271,19 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, object]:
         "bench_steps": args.bench_steps,
         "ms_per_step": round(avg_step_ms, 2),
         "tokens_per_sec": round(tok_per_sec, 1),
+        "est_hours_5_9b": round(est_hours_5_9b, 2),
         "peak_vram_gb": round(peak_vram_gb, 2) if peak_vram_gb is not None else None,
         "last_loss": round(float(last_loss.item()), 4),
     }
 
     print(
         f"Benchmark [{results['model_size']}] on {hw_name} ({results['dtype']}) | "
-        f"T={gpt_config.context_length} B={args.batch_size}x{args.grad_accum} | "
+        f"T={gpt_config.context_length} B={args.batch_size}x{args.grad_accum} "
+        f"({tokens_per_step:,} tok/step) | "
         f"compile={args.compile} ckpt={args.gradient_checkpointing} "
         f"chunked_ce={not return_logits}\n"
         f"  {avg_step_ms:.1f} ms/step | {tok_per_sec:,.0f} tok/s | "
+        f"~{est_hours_5_9b:.1f}h / 5.9B tok | "
         + (f"peak VRAM {peak_vram_gb:.2f} GB" if peak_vram_gb is not None else "peak VRAM N/A")
     )
 

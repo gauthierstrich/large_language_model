@@ -12,6 +12,9 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
+from llm.progress import format_duration
+from llm.progress import make_progress
+from llm.progress import progress_write
 from llm.training.config import TrainConfig
 from llm.training.device import resolve_device_and_dtype
 from llm.training.scheduler import get_lr
@@ -143,38 +146,52 @@ class Trainer:
         self.scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     @torch.no_grad()
-    def evaluate(self, num_batches: int = 10) -> dict[str, float]:
-        """Estimates mean train and validation loss over `num_batches`.
+    def evaluate(
+        self, num_batches: int = 10, eval_train: bool = True
+    ) -> dict[str, float]:
+        """Estimates mean validation (and optionally train) loss over `num_batches`.
 
         Args:
             num_batches: Maximum number of batches to evaluate per split.
+            eval_train: Whether to also evaluate on `train_loader`.
 
         Returns:
-            Dictionary mapping `'train'` and `'val'` to their mean losses.
+            Dictionary mapping evaluated split names to their mean losses.
         """
         self.model.eval()
         results: dict[str, float] = {}
-        splits = (("train", self.train_loader), ("val", self.val_loader))
+        splits = (
+            (("train", self.train_loader), ("val", self.val_loader))
+            if eval_train
+            else (("val", self.val_loader),)
+        )
 
         for name, loader in splits:
             losses: list[float] = []
-            for i, (x, y) in enumerate(loader):
-                if i >= num_batches:
-                    break
-                x = x.to(self.device, non_blocking=self.non_blocking)
-                y = y.to(self.device, non_blocking=self.non_blocking)
-                with torch.amp.autocast(
-                    device_type=self.device.type,
-                    dtype=self.dtype,
-                    enabled=self.use_autocast,
-                ):
-                    _, loss = self.model(
-                        x,
-                        y,
-                        return_logits=False,
-                        cross_entropy_chunk_size=self.config.cross_entropy_chunk_size,
-                    )
-                losses.append(loss.item())
+            with make_progress(
+                total=num_batches,
+                desc=f"Eval ({name})",
+                unit="batch",
+                leave=False,
+            ) as pbar:
+                for i, (x, y) in enumerate(loader):
+                    if i >= num_batches:
+                        break
+                    x = x.to(self.device, non_blocking=self.non_blocking)
+                    y = y.to(self.device, non_blocking=self.non_blocking)
+                    with torch.amp.autocast(
+                        device_type=self.device.type,
+                        dtype=self.dtype,
+                        enabled=self.use_autocast,
+                    ):
+                        _, loss = self.model(
+                            x,
+                            y,
+                            return_logits=False,
+                            cross_entropy_chunk_size=self.config.cross_entropy_chunk_size,
+                        )
+                    losses.append(loss.item())
+                    pbar.update(1)
             if losses:
                 results[name] = sum(losses) / len(losses)
 
@@ -259,13 +276,8 @@ class Trainer:
 
     @staticmethod
     def _format_eta(seconds: float) -> str:
-        """Formats remaining seconds as `HHh MMm SSs` or `MMm SSs`."""
-        secs = max(0, int(seconds))
-        hours, rem = divmod(secs, 3600)
-        minutes, secs = divmod(rem, 60)
-        if hours > 0:
-            return f"{hours:02d}h {minutes:02d}m {secs:02d}s"
-        return f"{minutes:02d}m {secs:02d}s"
+        """Formats remaining seconds using the shared duration formatter."""
+        return format_duration(seconds)
 
     def train(self, start_step: int = 0) -> None:
         """Runs the main training loop until `config.max_steps`.
@@ -278,91 +290,90 @@ class Trainer:
         accum_steps = self.config.gradient_accumulation_steps
 
         last_saved_step = -1
-        run_start = time.perf_counter()
-        for step in range(start_step, self.config.max_steps):
-            step_start = time.perf_counter()
-            lr = get_lr(step, self.config)
-            for param_group in self.optimizer.param_groups:
-                param_group["lr"] = lr
+        with make_progress(
+            total=self.config.max_steps,
+            initial=start_step,
+            desc="Train",
+            unit="step",
+        ) as pbar:
+            for step in range(start_step, self.config.max_steps):
+                step_start = time.perf_counter()
+                lr = get_lr(step, self.config)
+                for param_group in self.optimizer.param_groups:
+                    param_group["lr"] = lr
 
-            accum_loss = torch.zeros(
-                (), device=self.device, dtype=torch.float32
-            )
-            tokens_this_step = 0
-            for _ in range(accum_steps):
-                try:
-                    x, y = next(train_iter)
-                except StopIteration:
-                    train_iter = iter(self.train_loader)
-                    x, y = next(train_iter)
+                accum_loss = torch.zeros(
+                    (), device=self.device, dtype=torch.float32
+                )
+                tokens_this_step = 0
+                for _ in range(accum_steps):
+                    try:
+                        x, y = next(train_iter)
+                    except StopIteration:
+                        train_iter = iter(self.train_loader)
+                        x, y = next(train_iter)
 
-                tokens_this_step += x.numel()
-                x = x.to(self.device, non_blocking=self.non_blocking)
-                y = y.to(self.device, non_blocking=self.non_blocking)
-                with torch.amp.autocast(
-                    device_type=self.device.type,
-                    dtype=self.dtype,
-                    enabled=self.use_autocast,
-                ):
-                    _, loss = self.model(
-                        x,
-                        y,
-                        return_logits=False,
-                        cross_entropy_chunk_size=self.config.cross_entropy_chunk_size,
+                    tokens_this_step += x.numel()
+                    x = x.to(self.device, non_blocking=self.non_blocking)
+                    y = y.to(self.device, non_blocking=self.non_blocking)
+                    with torch.amp.autocast(
+                        device_type=self.device.type,
+                        dtype=self.dtype,
+                        enabled=self.use_autocast,
+                    ):
+                        _, loss = self.model(
+                            x,
+                            y,
+                            return_logits=False,
+                            cross_entropy_chunk_size=self.config.cross_entropy_chunk_size,
+                        )
+                        loss = loss / accum_steps
+                    accum_loss = accum_loss + loss.detach()
+                    self.scaler.scale(loss).backward()
+
+                if self.config.grad_clip > 0.0:
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(
+                        self.raw_model.parameters(), self.config.grad_clip
                     )
-                    loss = loss / accum_steps
-                accum_loss = accum_loss + loss.detach()
-                self.scaler.scale(loss).backward()
 
-            if self.config.grad_clip > 0.0:
-                self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(
-                    self.raw_model.parameters(), self.config.grad_clip
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                self.optimizer.zero_grad(set_to_none=True)
+
+                should_log = (
+                    step == start_step
+                    or step % self.config.log_interval == 0
+                    or step == self.config.max_steps - 1
                 )
+                pbar.update(1)
+                if should_log:
+                    if self.device.type == "cuda":
+                        torch.cuda.synchronize(self.device)
+                    elapsed = max(time.perf_counter() - step_start, 1e-6)
+                    tok_per_sec = tokens_this_step / elapsed
+                    loss_val = accum_loss.item()
+                    pbar.set_postfix(
+                        loss=f"{loss_val:.4f}",
+                        lr=f"{lr:.2e}",
+                        tok_s=f"{tok_per_sec:,.0f}",
+                        refresh=True,
+                    )
 
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-            self.optimizer.zero_grad(set_to_none=True)
+                if step % self.config.eval_interval == 0:
+                    metrics = self.evaluate(eval_train=False)
+                    val_loss = metrics.get("val", float("nan"))
+                    progress_write(
+                        f"eval step {step}/{self.config.max_steps} | "
+                        f"val_loss {val_loss:.4f} | lr {lr:.2e}"
+                    )
 
-            if step % self.config.log_interval == 0:
-                if self.device.type == "cuda":
-                    torch.cuda.synchronize(self.device)
-                now = time.perf_counter()
-                elapsed = max(now - step_start, 1e-6)
-                tok_per_sec = tokens_this_step / elapsed
-                steps_done = step - start_step + 1
-                steps_remaining = max(0, self.config.max_steps - 1 - step)
-                avg_step_time = (now - run_start) / steps_done
-                eta_str = self._format_eta(avg_step_time * steps_remaining)
-                pct = 100.0 * (step + 1) / self.config.max_steps
-                logger.info(
-                    "step %d/%d (%.1f%%) | loss %.4f | lr %.2e | "
-                    "%.0f ms/step | %.0f tok/s | ETA %s",
-                    step,
-                    self.config.max_steps,
-                    pct,
-                    accum_loss.item(),
-                    lr,
-                    elapsed * 1000.0,
-                    tok_per_sec,
-                    eta_str,
-                )
-
-            if step % self.config.eval_interval == 0:
-                metrics = self.evaluate()
-                train_loss = metrics.get("train", float("nan"))
-                val_loss = metrics.get("val", float("nan"))
-                logger.info(
-                    "eval step %d | train_loss %.4f | val_loss %.4f | lr %.2e",
-                    step,
-                    train_loss,
-                    val_loss,
-                    lr,
-                )
-
-            if step > 0 and step % self.config.save_interval == 0:
-                self.save_checkpoint(step)
-                last_saved_step = step
+                if step > 0 and step % self.config.save_interval == 0:
+                    ckpt_path = self.save_checkpoint(step)
+                    progress_write(
+                        f"saved checkpoint step {step} -> {ckpt_path}"
+                    )
+                    last_saved_step = step
 
         # Guarantee final evaluation and checkpoint at the end of training.
         final_step = self.config.max_steps - 1

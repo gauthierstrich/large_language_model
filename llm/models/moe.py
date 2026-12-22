@@ -74,6 +74,13 @@ class Router(nn.Module):
         Returns:
             A `RouterOutput` containing `(weights, indices, aux_loss)`.
         """
+        routing, _ = self.forward_with_counts(x)
+        return routing
+
+    def forward_with_counts(
+        self, x: torch.Tensor
+    ) -> tuple[RouterOutput, torch.Tensor]:
+        """Routes tokens and also returns per-expert token counts to avoid double bincount."""
         logits = self.gate(x).float()
         full_probs = F.softmax(logits, dim=-1)
 
@@ -82,22 +89,28 @@ class Router(nn.Module):
         )
         routing_weights = top_k_probs / top_k_probs.sum(dim=-1, keepdim=True)
 
+        flat_indices = top_k_indices.reshape(-1)
+        counts = torch.bincount(flat_indices, minlength=self.n_experts)
         aux_loss = self._compute_load_balancing_loss(
-            full_probs, top_k_indices
+            full_probs, top_k_indices, counts=counts
         )
         if self.router_z_loss_coef > 0.0:
             z_loss = torch.logsumexp(logits, dim=-1).square().mean()
             aux_loss = aux_loss + self.router_z_loss_coef * z_loss
-        return RouterOutput(
-            weights=routing_weights.to(x.dtype),
-            indices=top_k_indices,
-            aux_loss=aux_loss,
+        return (
+            RouterOutput(
+                weights=routing_weights.to(x.dtype),
+                indices=top_k_indices,
+                aux_loss=aux_loss,
+            ),
+            counts,
         )
 
     def _compute_load_balancing_loss(
         self,
         full_probs: torch.Tensor,
         top_k_indices: torch.Tensor,
+        counts: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Computes the Switch Transformer load-balancing auxiliary loss.
 
@@ -105,6 +118,7 @@ class Router(nn.Module):
             full_probs: Full softmax probabilities of shape
                 `(B, T, n_experts)` in `float32`.
             top_k_indices: Selected expert indices of shape `(B, T, top_k)`.
+            counts: Optional precomputed `torch.bincount` of `top_k_indices`.
 
         Returns:
             Scalar `float32` auxiliary loss tensor.
@@ -114,7 +128,8 @@ class Router(nn.Module):
 
         # f_i: fraction of token-to-expert assignments routed to each expert.
         flat_indices = top_k_indices.reshape(-1)
-        counts = torch.bincount(flat_indices, minlength=self.n_experts)
+        if counts is None:
+            counts = torch.bincount(flat_indices, minlength=self.n_experts)
         token_fraction = counts.float() / flat_indices.numel()
 
         return self.n_experts * torch.sum(token_fraction * mean_probs)
@@ -191,7 +206,7 @@ class MoELayer(nn.Module):
         batch_size, seq_len, d_model = x.shape
         num_tokens = batch_size * seq_len
 
-        routing = self.router(x)
+        routing, counts = self.router.forward_with_counts(x)
         x_flat = x.reshape(num_tokens, d_model)
         weights_flat = routing.weights.reshape(-1)
         indices_flat = routing.indices.reshape(-1)
@@ -202,8 +217,6 @@ class MoELayer(nn.Module):
         sorted_token_ids = order // self.top_k
         sorted_weights = weights_flat[order].unsqueeze(-1)
         sorted_x = x_flat[sorted_token_ids]
-
-        counts = torch.bincount(indices_flat, minlength=self.n_experts)
 
         mm_dtype = self._grouped_mm_dtype(sorted_x)
         if mm_dtype is not None:

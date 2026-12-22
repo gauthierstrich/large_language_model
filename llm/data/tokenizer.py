@@ -17,6 +17,8 @@ from tokenizers import decoders
 from tokenizers import models
 from tokenizers import pre_tokenizers
 
+from llm.progress import make_progress
+
 logger = logging.getLogger(__name__)
 
 EOS_TOKEN: Final[str] = "<|endoftext|>"
@@ -158,7 +160,13 @@ def encode_corpus_to_bin(
     total_tokens = 0
     total_docs = 0
     text_iter = iter_jsonl_texts(jsonl_path)
-    with output_bin_path.open("wb") as bin_file:
+    with (
+        output_bin_path.open("wb") as bin_file,
+        make_progress(
+            desc=f"Encode {jsonl_path.name}",
+            unit="doc",
+        ) as pbar,
+    ):
         while True:
             batch = list(itertools.islice(text_iter, batch_size))
             if not batch:
@@ -171,12 +179,8 @@ def encode_corpus_to_bin(
             np.asarray(chunk_ids, dtype=dtype).tofile(bin_file)
             total_tokens += len(chunk_ids)
             total_docs += len(batch)
-            if total_docs % 100_000 < batch_size:
-                logger.info(
-                    "Encoded %d documents (%d tokens)...",
-                    total_docs,
-                    total_tokens,
-                )
+            pbar.update(len(batch))
+            pbar.set_postfix(tok=f"{total_tokens/1e6:.1f}M", refresh=False)
 
     logger.info(
         "Encoded %d tokens (%s) to %s.",
@@ -233,21 +237,29 @@ def split_token_bin(
 
     # Stream chunks from memmap so multi-billion token splits stay low-RAM.
     chunk_tokens = 16_000_000
-    with val_out_path.open("wb") as val_file:
-        for start in range(split_idx, total_tokens, chunk_tokens):
-            end = min(start + chunk_tokens, total_tokens)
-            np.asarray(data[start:end], dtype=dtype).tofile(val_file)
+    with make_progress(
+        total=total_tokens,
+        desc="Split train/val",
+        unit="tok",
+        unit_scale=True,
+    ) as pbar:
+        with val_out_path.open("wb") as val_file:
+            for start in range(split_idx, total_tokens, chunk_tokens):
+                end = min(start + chunk_tokens, total_tokens)
+                np.asarray(data[start:end], dtype=dtype).tofile(val_file)
+                pbar.update(end - start)
 
-    in_place = train_out_path.resolve() == source_bin_path.resolve()
-    train_target = (
-        train_out_path.with_suffix(train_out_path.suffix + ".tmp")
-        if in_place
-        else train_out_path
-    )
-    with train_target.open("wb") as train_file:
-        for start in range(0, split_idx, chunk_tokens):
-            end = min(start + chunk_tokens, split_idx)
-            np.asarray(data[start:end], dtype=dtype).tofile(train_file)
+        in_place = train_out_path.resolve() == source_bin_path.resolve()
+        train_target = (
+            train_out_path.with_suffix(train_out_path.suffix + ".tmp")
+            if in_place
+            else train_out_path
+        )
+        with train_target.open("wb") as train_file:
+            for start in range(0, split_idx, chunk_tokens):
+                end = min(start + chunk_tokens, split_idx)
+                np.asarray(data[start:end], dtype=dtype).tofile(train_file)
+                pbar.update(end - start)
 
     del data
     if in_place:

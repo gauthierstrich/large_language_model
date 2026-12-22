@@ -14,6 +14,7 @@ from datasets import load_dataset
 from tokenizers import Tokenizer
 
 from llm.data.tokenizer import EOS_TOKEN
+from llm.progress import make_progress
 
 logger = logging.getLogger(__name__)
 
@@ -331,60 +332,50 @@ def prepare_sft_dataset(config: SFTDataConfig) -> dict[str, int]:
         "dropped_too_long": 0,
     }
     examples: list[dict[str, Any]] = []
-    start_time = time.perf_counter()
+    with make_progress(
+        total=config.max_examples,
+        desc="Prepare SFT",
+        unit="ex",
+    ) as pbar:
+        for record in dataset:
+            stats["seen"] += 1
+            messages = extract_messages(record)
+            if messages is None:
+                stats["dropped_invalid"] += 1
+                continue
 
-    for record in dataset:
-        stats["seen"] += 1
-        messages = extract_messages(record)
-        if messages is None:
-            stats["dropped_invalid"] += 1
-            continue
+            total_len, assistant_len = count_conversation_tokens(
+                messages, tokenizer
+            )
 
-        total_len, assistant_len = count_conversation_tokens(messages, tokenizer)
+            if assistant_len < config.min_response_tokens:
+                stats["dropped_too_short"] += 1
+                continue
 
-        if assistant_len < config.min_response_tokens:
-            stats["dropped_too_short"] += 1
-            continue
+            if total_len > config.max_seq_len:
+                stats["dropped_too_long"] += 1
+                continue
 
-        if total_len > config.max_seq_len:
-            stats["dropped_too_long"] += 1
-            continue
-
-        examples.append({"messages": messages})
-        stats["kept"] += 1
-
-        if stats["kept"] % 5_000 == 0:
-            elapsed = max(time.perf_counter() - start_time, 1e-6)
-            rate = stats["kept"] / elapsed
-            if config.max_examples is not None:
-                pct = 100.0 * stats["kept"] / config.max_examples
-                eta = (config.max_examples - stats["kept"]) / max(rate, 1e-6)
-                logger.info(
-                    "Kept %d/%d (%.1f%%) | ETA %s | seen=%d, too_long=%d, "
-                    "too_short=%d, invalid=%d",
-                    stats["kept"],
-                    config.max_examples,
-                    pct,
-                    _format_eta(eta),
-                    stats["seen"],
-                    stats["dropped_too_long"],
-                    stats["dropped_too_short"],
-                    stats["dropped_invalid"],
-                )
-            else:
-                logger.info(
-                    "Kept %d examples (%.0f ex/s) | seen=%d, too_long=%d, "
-                    "too_short=%d, invalid=%d",
-                    stats["kept"],
-                    rate,
-                    stats["seen"],
-                    stats["dropped_too_long"],
-                    stats["dropped_too_short"],
-                    stats["dropped_invalid"],
+            examples.append({"messages": messages})
+            stats["kept"] += 1
+            pbar.update(1)
+            if stats["kept"] % 250 == 0 or (
+                config.max_examples is not None
+                and stats["kept"] == config.max_examples
+            ):
+                pbar.set_postfix(
+                    seen=stats["seen"],
+                    long=stats["dropped_too_long"],
+                    short=stats["dropped_too_short"],
+                    inv=stats["dropped_invalid"],
+                    refresh=False,
                 )
 
-        if config.max_examples is not None and stats["kept"] >= config.max_examples:
-            break
+            if (
+                config.max_examples is not None
+                and stats["kept"] >= config.max_examples
+            ):
+                break
 
     if len(examples) < 2:
         raise ValueError(
