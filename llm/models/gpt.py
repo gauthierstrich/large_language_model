@@ -7,6 +7,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from llm.models.block import TransformerBlock
 from llm.models.config import GPTConfig
@@ -51,11 +52,12 @@ class GPT(nn.Module):
         # Scale residual projections by 1 / sqrt(2 * n_layers) (GPT-2 init).
         resid_std = 0.02 / math.sqrt(2.0 * config.n_layers)
         for name, param in self.named_parameters():
-            if name.endswith(("output_proj.weight", "down_proj.weight")):
+            if name.endswith(("output_proj.weight", "down_proj.weight", "w_down")):
                 nn.init.normal_(param, mean=0.0, std=resid_std)
 
         # Tie input token embeddings and output projection weights.
         self.lm_head.weight = self.token_emb.weight
+        self.gradient_checkpointing = False
 
     @staticmethod
     def _init_weights(module: nn.Module) -> None:
@@ -78,30 +80,62 @@ class GPT(nn.Module):
             return total, total
 
         inactive_experts = self.config.n_experts - self.config.top_k
-        expert_params_per_layer = sum(
-            p.numel() for p in self.blocks[0].ffn.experts[0].parameters()  # type: ignore[union-attr]
-        )
+        moe_layer = self.blocks[0].ffn
+        expert_params_per_layer = (
+            moe_layer.w_gate_up.numel() + moe_layer.w_down.numel()  # type: ignore[union-attr]
+        ) // self.config.n_experts
         inactive_total = (
             self.config.n_layers * inactive_experts * expert_params_per_layer
         )
         return total, total - inactive_total
 
+    def _chunked_cross_entropy(
+        self,
+        x: torch.Tensor,
+        targets: torch.Tensor,
+        chunk_size: int,
+    ) -> torch.Tensor:
+        """Computes LM head projection + cross-entropy in token chunks to save VRAM."""
+        x_flat = x.reshape(-1, x.size(-1))
+        targets_flat = targets.reshape(-1)
+        n_tokens = x_flat.size(0)
+
+        total_loss = x_flat.new_zeros((), dtype=torch.float32)
+        valid_tokens = targets_flat.new_zeros(())
+        for start in range(0, n_tokens, chunk_size):
+            end = min(start + chunk_size, n_tokens)
+            chunk_targets = targets_flat[start:end]
+            chunk_logits = self.lm_head(x_flat[start:end])
+            total_loss = total_loss + F.cross_entropy(
+                chunk_logits, chunk_targets, ignore_index=-100, reduction="sum"
+            )
+            valid_tokens = valid_tokens + (chunk_targets != -100).sum()
+
+        return total_loss / valid_tokens.clamp(min=1)
+
     def forward(
         self,
         idx: torch.Tensor,
         targets: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return_logits: bool = True,
+        cross_entropy_chunk_size: int = 1024,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Runs a forward pass and optionally computes next-token + MoE aux loss.
 
         Args:
             idx: Token IDs of shape `(B, T)` with `T <= config.context_length`.
             targets: Optional target token IDs of shape `(B, T)` for
                 cross-entropy loss computation.
+            return_logits: When `False` and `targets` is provided, computes
+                chunked cross-entropy without materializing full `(B, T, V)`
+                logits, returning `(None, loss)`.
+            cross_entropy_chunk_size: Number of tokens per chunk when
+                `return_logits=False`.
 
         Returns:
             A tuple `(logits, loss)` where `logits` has shape
-            `(B, T, vocab_size)` and `loss` is a scalar tensor if `targets` is
-            provided, else `None`.
+            `(B, T, vocab_size)` (or `None` when `return_logits=False`) and
+            `loss` is a scalar tensor if `targets` is provided, else `None`.
 
         Raises:
             ValueError: If `idx.shape[1]` exceeds `config.context_length`.
@@ -119,21 +153,34 @@ class GPT(nn.Module):
         x = self.emb_dropout(self.token_emb(idx))
 
         aux_losses: list[torch.Tensor] = []
+        use_ckpt = self.gradient_checkpointing and self.training
         for block in self.blocks:
-            x, aux_loss = block(x, cos, sin)
+            if use_ckpt:
+                x, aux_loss = checkpoint(
+                    block, x, cos, sin, use_reentrant=False
+                )
+            else:
+                x, aux_loss = block(x, cos, sin)
             if aux_loss is not None:
                 aux_losses.append(aux_loss)
 
         x = self.final_norm(x)
-        logits = self.lm_head(x)
 
         if targets is None:
-            return logits, None
+            return self.lm_head(x), None
 
-        loss = F.cross_entropy(
-            logits.view(-1, logits.size(-1)),
-            targets.view(-1),
-        )
+        if return_logits:
+            logits: torch.Tensor | None = self.lm_head(x)
+            loss = F.cross_entropy(
+                logits.view(-1, logits.size(-1)),
+                targets.view(-1),
+            )
+        else:
+            logits = None
+            loss = self._chunked_cross_entropy(
+                x, targets, cross_entropy_chunk_size
+            )
+
         if aux_losses and self.config.aux_loss_coef > 0.0:
             mean_aux_loss = torch.stack(aux_losses).mean()
             loss = loss + self.config.aux_loss_coef * mean_aux_loss

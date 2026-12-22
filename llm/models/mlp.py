@@ -26,11 +26,8 @@ class MLP(nn.Module):
         super().__init__()
         assert config.d_ff is not None
 
-        self.gate_proj = nn.Linear(
-            config.d_model, config.d_ff, bias=config.bias
-        )
-        self.up_proj = nn.Linear(
-            config.d_model, config.d_ff, bias=config.bias
+        self.gate_up_proj = nn.Linear(
+            config.d_model, 2 * config.d_ff, bias=config.bias
         )
         self.down_proj = nn.Linear(
             config.d_ff, config.d_model, bias=config.bias
@@ -46,5 +43,6 @@ class MLP(nn.Module):
         Returns:
             Output tensor of shape `(..., d_model)`.
         """
-        hidden = F.silu(self.gate_proj(x)) * self.up_proj(x)
+        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        hidden = F.silu(gate) * up
         return self.dropout(self.down_proj(hidden))

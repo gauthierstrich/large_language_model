@@ -110,6 +110,11 @@ class Trainer:
             config.device, config.dtype
         )
         self.raw_model = model.to(self.device)
+        if config.gradient_checkpointing and hasattr(
+            self.raw_model, "gradient_checkpointing"
+        ):
+            self.raw_model.gradient_checkpointing = True
+            logger.info("Enabled gradient checkpointing.")
         if compile_model and self.device.type == "cuda":
             major, _ = torch.cuda.get_device_capability(self.device)
             if major >= 8:
@@ -163,7 +168,12 @@ class Trainer:
                     dtype=self.dtype,
                     enabled=self.use_autocast,
                 ):
-                    _, loss = self.model(x, y)
+                    _, loss = self.model(
+                        x,
+                        y,
+                        return_logits=False,
+                        cross_entropy_chunk_size=self.config.cross_entropy_chunk_size,
+                    )
                 losses.append(loss.item())
             if losses:
                 results[name] = sum(losses) / len(losses)
@@ -275,7 +285,9 @@ class Trainer:
             for param_group in self.optimizer.param_groups:
                 param_group["lr"] = lr
 
-            accum_loss = 0.0
+            accum_loss = torch.zeros(
+                (), device=self.device, dtype=torch.float32
+            )
             tokens_this_step = 0
             for _ in range(accum_steps):
                 try:
@@ -292,9 +304,14 @@ class Trainer:
                     dtype=self.dtype,
                     enabled=self.use_autocast,
                 ):
-                    _, loss = self.model(x, y)
+                    _, loss = self.model(
+                        x,
+                        y,
+                        return_logits=False,
+                        cross_entropy_chunk_size=self.config.cross_entropy_chunk_size,
+                    )
                     loss = loss / accum_steps
-                accum_loss += loss.item()
+                accum_loss = accum_loss + loss.detach()
                 self.scaler.scale(loss).backward()
 
             if self.config.grad_clip > 0.0:
@@ -324,7 +341,7 @@ class Trainer:
                     step,
                     self.config.max_steps,
                     pct,
-                    accum_loss,
+                    accum_loss.item(),
                     lr,
                     elapsed * 1000.0,
                     tok_per_sec,

@@ -77,13 +77,10 @@ class MoETest(unittest.TestCase):
         self.assertGreater(
             self.moe.router.gate.weight.grad.abs().sum().item(), 0.0
         )
-        expert_grads = [
-            p.grad.abs().sum().item()
-            for expert in self.moe.experts
-            for p in expert.parameters()
-            if p.grad is not None
-        ]
-        self.assertGreater(sum(expert_grads), 0.0)
+        self.assertIsNotNone(self.moe.w_gate_up.grad)
+        self.assertIsNotNone(self.moe.w_down.grad)
+        self.assertGreater(self.moe.w_gate_up.grad.abs().sum().item(), 0.0)
+        self.assertGreater(self.moe.w_down.grad.abs().sum().item(), 0.0)
 
     def test_eval_mode_is_deterministic(self) -> None:
         """Verifies repeated eval-mode forward passes are identical."""

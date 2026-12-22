@@ -9,7 +9,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from llm.models.config import GPTConfig
-from llm.models.mlp import MLP
 
 
 class RouterOutput(NamedTuple):
@@ -125,13 +124,14 @@ class Router(nn.Module):
 class MoELayer(nn.Module):
     """Sparse Mixture-of-Experts layer replacing a dense feed-forward MLP.
 
-    Dispatches each token to its Top-K experts using a single sorted token
-    permutation (avoiding `E` full-tensor scans and per-expert host syncs),
-    then combines expert outputs weighted by their routing probabilities.
+    Stores all expert weights in contiguous 3D tensors (`w_gate_up` and
+    `w_down`) with fused SwiGLU gate/up projections. On CUDA with bf16/fp16
+    and PyTorch >= 2.6, dispatches all experts in two `torch._grouped_mm`
+    calls with zero CPU-GPU synchronization and full `torch.compile` support.
     """
 
     def __init__(self, config: GPTConfig) -> None:
-        """Initializes the router and `n_experts` independent MLP experts.
+        """Initializes the router and 3D batched expert weight tensors.
 
         Args:
             config: Model configuration with `n_experts` and `top_k` set.
@@ -145,12 +145,33 @@ class MoELayer(nn.Module):
                 "MoELayer requires both config.n_experts and config.top_k "
                 "to be set."
             )
+        assert config.d_ff is not None
 
         self.n_experts = config.n_experts
         self.top_k = config.top_k
+        self.d_model = config.d_model
+        self.d_ff = config.d_ff
         self.router = Router(config)
-        self.experts = nn.ModuleList(
-            [MLP(config) for _ in range(self.n_experts)]
+        self.dropout = nn.Dropout(config.dropout)
+
+        # Contiguous 3D expert weights with fused gate+up projection:
+        # w_gate_up: (E, d_model, 2 * d_ff), w_down: (E, d_ff, d_model).
+        self.w_gate_up = nn.Parameter(
+            torch.empty(self.n_experts, self.d_model, 2 * self.d_ff)
+        )
+        self.w_down = nn.Parameter(
+            torch.empty(self.n_experts, self.d_ff, self.d_model)
+        )
+        nn.init.normal_(self.w_gate_up, mean=0.0, std=0.02)
+        nn.init.normal_(self.w_down, mean=0.0, std=0.02)
+
+    @staticmethod
+    def _can_use_grouped_mm(x: torch.Tensor) -> bool:
+        """Returns True if `torch._grouped_mm` is supported for `x`."""
+        return (
+            x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and hasattr(torch, "_grouped_mm")
         )
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -175,24 +196,47 @@ class MoELayer(nn.Module):
         # Group all (token, k) assignments by expert in a single sort pass.
         order = torch.argsort(indices_flat, stable=True)
         sorted_token_ids = order // self.top_k
-        sorted_weights = weights_flat[order]
+        sorted_weights = weights_flat[order].unsqueeze(-1)
+        sorted_x = x_flat[sorted_token_ids]
 
-        # Single host sync for all expert token counts instead of E syncs.
-        expert_counts = torch.bincount(
-            indices_flat, minlength=self.n_experts
-        ).tolist()
+        counts = torch.bincount(indices_flat, minlength=self.n_experts)
 
+        if self._can_use_grouped_mm(sorted_x):
+            # Zero host-sync GPU grouped GEMM path (full torch.compile support).
+            offs = counts.cumsum(0, dtype=torch.int32)
+            gate_up = torch._grouped_mm(
+                sorted_x, self.w_gate_up.to(sorted_x.dtype), offs=offs
+            )
+            gate, up = gate_up.chunk(2, dim=-1)
+            hidden = F.silu(gate) * up
+            expert_out = self.dropout(
+                torch._grouped_mm(
+                    hidden, self.w_down.to(sorted_x.dtype), offs=offs
+                )
+            )
+            output = torch.zeros_like(x_flat)
+            output.index_add_(0, sorted_token_ids, expert_out * sorted_weights)
+            return output.reshape(batch_size, seq_len, d_model), routing.aux_loss
+
+        # Portable fallback for CPU, MPS, or float32 using fused 3D weights.
+        expert_counts = counts.tolist()
         output = torch.zeros_like(x_flat)
         offset = 0
-        for expert, count in zip(self.experts, expert_counts, strict=True):
+        w_gate_up = self.w_gate_up.to(sorted_x.dtype)
+        w_down = self.w_down.to(sorted_x.dtype)
+        for expert_idx, count in enumerate(expert_counts):
             if count == 0:
                 continue
             end = offset + count
             token_ids = sorted_token_ids[offset:end]
-            expert_weights = sorted_weights[offset:end].unsqueeze(-1)
-
-            expert_out = expert(x_flat[token_ids])
-            output.index_add_(0, token_ids, expert_out * expert_weights)
+            gate, up = (sorted_x[offset:end] @ w_gate_up[expert_idx]).chunk(
+                2, dim=-1
+            )
+            hidden = F.silu(gate) * up
+            expert_out = self.dropout(hidden @ w_down[expert_idx])
+            output.index_add_(
+                0, token_ids, expert_out * sorted_weights[offset:end]
+            )
             offset = end
 
         return output.reshape(batch_size, seq_len, d_model), routing.aux_loss

@@ -32,14 +32,12 @@ class CausalSelfAttention(nn.Module):
         self.head_dim = config.head_dim
         self.dropout = config.dropout
 
-        self.query_proj = nn.Linear(
-            config.d_model, self.n_heads * self.head_dim, bias=config.bias
-        )
-        self.key_proj = nn.Linear(
-            config.d_model, self.n_kv_heads * self.head_dim, bias=config.bias
-        )
-        self.value_proj = nn.Linear(
-            config.d_model, self.n_kv_heads * self.head_dim, bias=config.bias
+        self.q_size = self.n_heads * self.head_dim
+        self.kv_size = self.n_kv_heads * self.head_dim
+        self.qkv_proj = nn.Linear(
+            config.d_model,
+            self.q_size + 2 * self.kv_size,
+            bias=config.bias,
         )
         self.output_proj = nn.Linear(
             config.d_model, config.d_model, bias=config.bias
@@ -64,23 +62,20 @@ class CausalSelfAttention(nn.Module):
         """
         batch_size, seq_len, d_model = x.shape
 
-        # Project and split into heads:
+        # Single fused QKV projection, then split and reshape into heads:
         # query: (B, n_heads, T, D_h), key/value: (B, n_kv_heads, T, D_h).
-        query = (
-            self.query_proj(x)
-            .view(batch_size, seq_len, self.n_heads, self.head_dim)
-            .transpose(1, 2)
+        q_proj, k_proj, v_proj = self.qkv_proj(x).split(
+            (self.q_size, self.kv_size, self.kv_size), dim=-1
         )
-        key = (
-            self.key_proj(x)
-            .view(batch_size, seq_len, self.n_kv_heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        value = (
-            self.value_proj(x)
-            .view(batch_size, seq_len, self.n_kv_heads, self.head_dim)
-            .transpose(1, 2)
-        )
+        query = q_proj.view(
+            batch_size, seq_len, self.n_heads, self.head_dim
+        ).transpose(1, 2)
+        key = k_proj.view(
+            batch_size, seq_len, self.n_kv_heads, self.head_dim
+        ).transpose(1, 2)
+        value = v_proj.view(
+            batch_size, seq_len, self.n_kv_heads, self.head_dim
+        ).transpose(1, 2)
 
         # Apply Rotary Position Embeddings to Q and K.
         query = apply_rotary_emb(query, cos, sin)

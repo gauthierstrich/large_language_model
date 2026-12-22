@@ -55,6 +55,8 @@ class TrainConfig:
     checkpoint_dir: Path = Path("checkpoints")
     device: str = "auto"
     dtype: str = "auto"
+    gradient_checkpointing: bool = False
+    cross_entropy_chunk_size: int = 1024
 
     def __post_init__(self) -> None:
         if self.batch_size <= 0:
@@ -115,6 +117,11 @@ class TrainConfig:
             raise ValueError(
                 f"dtype must be one of {sorted(_VALID_DTYPES)}, "
                 f"got {self.dtype!r}."
+            )
+        if self.cross_entropy_chunk_size <= 0:
+            raise ValueError(
+                "cross_entropy_chunk_size must be positive, "
+                f"got {self.cross_entropy_chunk_size}."
             )
 
     @property

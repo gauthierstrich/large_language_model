@@ -172,6 +172,17 @@ def _parse_args() -> argparse.Namespace:
         help="Enable torch.compile() on CUDA for faster training.",
     )
     parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Enable activation checkpointing per Transformer block to save VRAM.",
+    )
+    parser.add_argument(
+        "--ce-chunk-size",
+        type=int,
+        default=1024,
+        help="Token chunk size for chunked LM-head cross-entropy loss.",
+    )
+    parser.add_argument(
         "--resume",
         type=str,
         default=None,
@@ -217,6 +228,8 @@ def main() -> None:
         checkpoint_dir=args.checkpoint_dir,
         device=args.device,
         dtype=args.dtype,
+        gradient_checkpointing=args.gradient_checkpointing,
+        cross_entropy_chunk_size=args.ce_chunk_size,
     )
 
     resolved_device = (

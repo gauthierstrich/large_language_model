@@ -26,10 +26,10 @@
   urlcolor=blue!60!black
 }
 
-\title{From Dense 110M GPT to a 383M Sparse Mixture-of-Experts French Language Model: Architecture, Pre-Training, and Empirical Analysis}
+\title{From-Scratch Pre-Training of a 383M-Parameter (128M Active) Sparse Mixture-of-Experts French Decoder-Only Transformer}
 
 \author{
-  Gauthier Strich\thanks{Technical Report (v3 --- Sparse MoE Architecture \& 5.9B-Token Pre-Training). Source code, autonomous Google Colab notebooks, training logs, and unit tests are publicly available at \url{https://github.com/gauthierstrich/large_language_model}.} \\
+  Gauthier Strich\thanks{Technical Report --- Sparse MoE Pre-Training Complete. Source code, autonomous Google Colab notebooks, and unit tests are publicly available at \url{https://github.com/gauthierstrich/large_language_model}.} \\
   Independent Researcher \\
   \texttt{https://github.com/gauthierstrich/large\_language\_model}
 }
@@ -39,63 +39,70 @@
 \maketitle
 
 \begin{abstract}
-We present the third technical report (v3) documenting the architectural evolution and from-scratch pre-training of our French decoder-only Transformer family in pure PyTorch, progressing from a \textbf{v1} 110.3M-parameter dense GPT-2 Small baseline to a \textbf{v2} \textbf{383.3M-parameter (128.5M active/token) Sparse Mixture-of-Experts (MoE)} language model. All training runs were executed exclusively on a single \textbf{NVIDIA A100-SXM4-40GB} GPU via autonomous Google Colab notebooks. To overcome the context ceiling, KV-cache footprint, and capacity limits of v1, our v2 architecture replaces learned absolute positional embeddings, standard Multi-Head Attention, and dense GELU MLPs with four modern components: \textbf{Rotary Position Embeddings (RoPE)} ($\theta = 10{,}000$, doubling context to $T_{\max} = 2{,}048$), \textbf{Grouped-Query Attention (GQA)} (12 query heads, 4 KV heads, $3\times$ KV-cache reduction via native PyTorch FlashAttention SDPA), \textbf{bias-free SwiGLU} feed-forward experts ($d_{\text{ff}} = 1{,}536$), and \textbf{Top-2 Sparse MoE} layers ($E = 8$ experts per block) stabilized by \texttt{float32} Switch Transformer load-balancing ($\alpha_{\text{aux}} = 0.01$) and ST-MoE router $z$-loss ($\alpha_z = 10^{-3}$). We expand our zero-JSONL resumable streaming pipeline to blend the complete \textbf{Wikipedia FR} ($\approx 2.56\text{M}$ articles) with 6,000,000 \textbf{FineWeb-2 FR} documents ($\approx 5.7\text{B}$ tokens, 32k Byte-Level BPE) and pre-train the v2 MoE model for 45,000 steps ($5.90\text{B}$ tokens, $131{,}072$ tokens/step, \texttt{bf16}+TF32+\texttt{torch.compile}). On stratified validation evaluation (262,144 tokens from the 64.79M-token v2 validation set, executed locally in \texttt{float16} on Apple Silicon M3 MPS at 5,485~tokens/s), \texttt{ckpt\_step\_44999.pt} achieves a validation cross-entropy of \textbf{2.6944 $\pm$ 0.0397} (perplexity \textbf{14.80}, a \textbf{28.5\%} perplexity reduction over the v1 110.3M dense model's 20.71), \textbf{45.37\%} Top-1 and \textbf{68.25\%} Top-5 next-token accuracy, and healthy expert load balancing (mean per-layer std \textbf{2.77\%} around the 12.5\% uniform ideal, zero dead experts). We also retain our v1 Phase~1 Supervised Fine-Tuning (SFT) results (perplexity 10.12 $\to$ 6.80) and detail inference upgrades (nucleus top-$p$ sampling, repetition penalty, \texttt{--chat} mode) alongside our roadmap for v2 MoE SFT and preference alignment.
+We present the architecture, data engineering, and from-scratch pre-training of a \textbf{383.3M-parameter (128.5M active per token) Sparse Mixture-of-Experts (MoE)} French decoder-only Transformer built in pure PyTorch and trained on a single \textbf{NVIDIA A100-SXM4-40GB} GPU. Our architecture combines Pre-Norm \texttt{float32}-upcast \texttt{RMSNorm}, \textbf{Rotary Position Embeddings (RoPE)} ($\theta = 10{,}000$, $T_{\max} = 2{,}048$), \textbf{Grouped-Query Attention (GQA)} (12 query heads, 4 key-value heads, $3\times$ KV-cache reduction via native PyTorch FlashAttention SDPA), \textbf{bias-free SwiGLU} feed-forward experts ($d_{\text{ff}} = 1{,}536$), and \textbf{Top-2 Sparse MoE} layers ($E = 8$ experts per block) stabilized by \texttt{float32} Switch Transformer load-balancing ($\alpha_{\text{aux}} = 0.01$) and ST-MoE router $z$-loss ($\alpha_z = 10^{-3}$), alongside weight-tied embeddings and depth-scaled residual initialization. Using a zero-JSONL resumable streaming pipeline, we blend the complete \textbf{Wikipedia FR} ($\approx 2.56\text{M}$ articles) with 6,000,000 \textbf{FineWeb-2 FR} documents ($\approx 5.7\text{B}$ tokens, 32,000-token Byte-Level BPE, \texttt{uint16} memory-mapped binaries) and pre-train for 45,000 optimizer steps ($5.90\text{B}$ tokens, $131{,}072$ tokens/step, \texttt{bf16}+TF32+\texttt{torch.compile}). On stratified validation evaluation (262,144 tokens from the 64.79M-token validation set, executed in \texttt{float16} on Apple Silicon M3 MPS at 5,485~tokens/s), the final checkpoint (\texttt{ckpt\_step\_44999.pt}) achieves a cross-entropy loss of \textbf{2.6944 $\pm$ 0.0397} (perplexity \textbf{14.80}), \textbf{45.37\%} Top-1 and \textbf{68.25\%} Top-5 next-token accuracy, a continuous positional loss drop from \textbf{3.3226} (tokens 0--64) to \textbf{2.6530} (tokens 1,984--2,048) confirming long-context RoPE utilization, and balanced routing across all 8 experts (11.44\%--13.95\% mean load around the 12.5\% uniform ideal, zero dead experts). Post-training (Supervised Fine-Tuning and preference alignment) has not yet been executed on this MoE backbone and constitutes the immediate next phase of the project.
 \end{abstract}
 
 \section{Introduction}
 \label{sec:intro}
 
-Autoregressive decoder-only Transformers~\cite{vaswani2017attention,radford2019language} trained via next-token prediction and aligned through post-training~\cite{ouyang2022instructgpt} form the foundation of modern Large Language Models (LLMs). While our previous report (v2) validated an end-to-end pre-training and Supervised Fine-Tuning (SFT) lifecycle for a 110.3M-parameter dense French GPT-2 model on a single cloud GPU, dense architectures face a fundamental compute--capacity trade-off: scaling parameter count increases per-token FLOPs linearly.
+Autoregressive decoder-only Transformers~\cite{vaswani2017attention,radford2019language} trained via next-token prediction form the foundation of modern Large Language Models (LLMs). While dense architectures couple parameter capacity linearly with per-token compute, \textbf{Sparse Mixture-of-Experts (MoE)} models decouple total capacity from active FLOPs by routing each token to only a small subset of feed-forward experts~\cite{fedus2022switch,zoph2022stmoe}.
 
-In this \textbf{Version~3 (v3)} technical report, we document the complete modernization of the \texttt{llm} codebase from a dense GPT-2 core (\textbf{v1}) to a frontier-style \textbf{Sparse Mixture-of-Experts (MoE)} decoder-only Transformer (\textbf{v2}), trained from scratch on a single \textbf{NVIDIA A100-SXM4-40GB} GPU. Our core contributions are:
+Executing a complete, reproducible Sparse MoE pre-training run from scratch on a single cloud GPU (\textbf{NVIDIA A100-SXM4-40GB} via Google Colab) requires solving both algorithmic and systems challenges: preventing router collapse under \texttt{bfloat16} mixed precision, eliminating host-GPU synchronization bottlenecks during sparse token dispatch, streaming multi-billion-token French corpora without Apache Arrow or disk-space overflows, and surviving VM preemptions via atomic checkpoint persistence.
 
+This technical report documents the current \texttt{llm} codebase and completed \textbf{Phase~0 (Pre-Training)} milestone of our 383.3M-parameter French Sparse MoE language model. Our core contributions are:
 \begin{itemize}
-  \item \textbf{Modernized Sparse MoE Architecture (v2):} Replacement of absolute positional embeddings, MHA, and dense GELU MLPs with \textbf{RoPE}~\cite{su2021roformer}, \textbf{3:1 GQA}~\cite{ainslie2023gqa} over FlashAttention SDPA~\cite{dao2022flashattention}, \textbf{SwiGLU}~\cite{shazeer2020glu}, and \textbf{Top-2 Sparse MoE} ($E=8$ experts) with Switch load-balancing~\cite{fedus2022switch} and ST-MoE router $z$-loss~\cite{zoph2022stmoe}, scaling capacity $3.47\times$ to \textbf{383.28M total parameters} while activating only \textbf{128.48M parameters per token} and doubling context length to $T_{\max} = 2{,}048$.
-  \item \textbf{5.90B-Token Blended French Pre-Training on A100-40GB:} Extension of \texttt{scripts/prepare\_fineweb\_resumable.py} to stream and mix the complete \textbf{Wikipedia FR} corpus with 6M \textbf{FineWeb-2 FR}~\cite{penedo2024fineweb} documents, followed by 45,000-step pre-training ($5.90\text{B}$ tokens) on a single A100-40GB GPU.
-  \item \textbf{Empirical Validation \& Router Health Analysis:} Stratified evaluation of the final v2 checkpoint (\texttt{ckpt\_step\_44999.pt}) demonstrating \textbf{val\_loss = 2.6944} (PPL \textbf{14.80}, $-28.5\%$ vs.\ v1), \textbf{45.37\%} Top-1 accuracy, and well-balanced expert routing across all 12 layers without expert collapse.
-  \item \textbf{Inference Controls \& Software Rigor:} Addition of nucleus (top-$p$) sampling, repetition penalty, and \texttt{--chat} mode in \texttt{GPT.generate()} and \texttt{scripts/generate.py}, backed by 13 iterative GitHub commits and a 54-test \texttt{pytest} suite (including dedicated MoE, RoPE, and GQA verification).
+  \item \textbf{Modern Sparse MoE Architecture:} A clean, modular PyTorch decoder-only Transformer (\texttt{llm/models/}) integrating Pre-Norm \texttt{float32}-upcast \texttt{RMSNorm}~\cite{zhang2019rmsnorm}, \textbf{RoPE}~\cite{su2021roformer} ($T_{\max}=2{,}048$), \textbf{3:1 GQA}~\cite{ainslie2023gqa} over FlashAttention SDPA~\cite{dao2022flashattention}, \textbf{SwiGLU}~\cite{shazeer2020glu}, and \textbf{Top-2 Sparse MoE} ($E=8$ experts) with Switch load-balancing and ST-MoE router $z$-loss, exposed in \texttt{moe-small} (58.87M / 40.00M active) and \texttt{moe} (383.28M / 128.48M active) presets.
+  \item \textbf{5.90B-Token Blended French Pre-Training on A100-40GB:} A zero-JSONL resumable streaming pipeline (\texttt{scripts/prepare\_fineweb\_resumable.py}) combining the complete \textbf{Wikipedia FR} corpus with 6M \textbf{FineWeb-2 FR}~\cite{penedo2024fineweb} documents, followed by 45,000-step pre-training ($5.90\text{B}$ tokens) on a single A100-40GB GPU.
+  \item \textbf{Empirical Validation \& MoE Diagnostics:} Stratified evaluation of \texttt{ckpt\_step\_44999.pt} confirming strong language modeling (\texttt{val\_loss = 2.6944}, PPL~\textbf{14.80}, 45.37\% Top-1 accuracy), effective 2,048-token RoPE context scaling, and collapse-free expert load balancing across all 12 layers.
+  \item \textbf{Inference Controls \& Software Rigor:} Autoregressive decoding with temperature, top-$k$, nucleus top-$p$, repetition penalty, and \texttt{--chat} formatting, backed by autonomous Colab notebooks, strict \texttt{ruff} linting, and a 54-test \texttt{pytest} suite.
 \end{itemize}
 
-\section{Model Architecture: Evolution from Dense v1 to Sparse MoE v2}
+\section{Model Architecture}
 \label{sec:architecture}
 
-Our v1 baseline implemented a GPT-2 Small core ($d_{\text{model}} = 768$, $L = 12$, $H = 12$, $T_{\max} = 1{,}024$) with learned absolute positional embeddings, Pre-Norm \texttt{float32}-upcast \texttt{RMSNorm}~\cite{zhang2019rmsnorm,xiong2020prenorm}, bias-free GELU MLPs~\cite{hendrycks2016gelu}, weight-tied embeddings~\cite{press2017tying}, and depth-scaled residual initialization~\cite{radford2019language}. In v2, we preserve Pre-Norm \texttt{RMSNorm}, weight tying, and depth-scaled initialization ($1/\sqrt{2L}$ on \texttt{output\_proj.weight} and \texttt{down\_proj.weight}), while overhauling positional encoding, attention, and feed-forward computation (Figure~\ref{fig:architecture}).
+The \texttt{GPT} model (\texttt{llm/models/gpt.py}) implements a Pre-Norm~\cite{xiong2020prenorm} decoder-only Transformer with RoPE, GQA, SwiGLU, and Sparse Top-$K$ MoE (Figure~\ref{fig:architecture}). Given discrete token indices $\mathbf{x} = (x_1, \dots, x_T) \in \{0, \dots, V-1\}^T$ with $T \le T_{\max}$, the network computes next-token logits $\mathbf{Z} \in \mathbb{R}^{T \times V}$ and an auxiliary load-balancing loss as follows.
 
-\subsection{Mathematical Formulation of v2 Upgrades}
+\subsection{Mathematical Formulation}
 
-\paragraph{1. Rotary Position Embeddings (RoPE).}
-We eliminate the learned positional embedding table $\mathbf{W}_p \in \mathbb{R}^{T_{\max} \times d_{\text{model}}}$, so the input representation is purely $\mathbf{h}^{(0)} = \mathrm{Dropout}(\mathbf{W}_e[\mathbf{x}])$. Relative positional information is injected directly into queries and keys inside each attention layer via RoPE~\cite{su2021roformer} (\texttt{llm/models/rope.py}). Cosine and sine tables are precomputed in \texttt{float32} up to $T_{\max} = 2{,}048$ with base frequency $\theta = 10{,}000$:
+\paragraph{Input Embeddings and Pre-Norm RMSNorm.}
+Token indices are embedded via $\mathbf{W}_e \in \mathbb{R}^{V \times d_{\text{model}}}$ with no learned positional embedding table: $\mathbf{h}^{(0)} = \mathrm{Dropout}(\mathbf{W}_e[\mathbf{x}])$. Before every attention sub-layer, MoE sub-layer, and the final LM head, activations pass through \texttt{RMSNorm}~\cite{zhang2019rmsnorm} (\texttt{llm/models/norm.py}) computed in \texttt{float32} and cast back to the activation dtype:
+\begin{equation}
+  \mathrm{RMSNorm}(\mathbf{u}) = \frac{\mathbf{u}}{\sqrt{\frac{1}{d_{\text{model}}} \sum_{i=1}^{d_{\text{model}}} u_i^2 + \epsilon}} \odot \boldsymbol{\gamma}, \qquad \epsilon = 10^{-6}.
+\end{equation}
+
+\paragraph{Rotary Position Embeddings (RoPE).}
+Relative position information is injected into queries and keys via RoPE~\cite{su2021roformer} (\texttt{llm/models/rope.py}). Cosine and sine frequency tables are precomputed in \texttt{float32} up to $T_{\max} = 2{,}048$ with base frequency $\theta = 10{,}000$ and registered as non-persistent buffers:
 \begin{equation}
   \omega_j = \theta^{-2j / d_h}, \qquad j \in \{0, \dots, d_h/2 - 1\},
 \end{equation}
-and applied in \texttt{float32} (cast back to activation dtype) to split half-vectors $(\mathbf{u}_1, \mathbf{u}_2)$ of $\mathbf{Q}$ and $\mathbf{K}$:
+and applied in \texttt{float32} to split half-vectors $(\mathbf{u}_1, \mathbf{u}_2)$ of $\mathbf{Q}$ and $\mathbf{K}$:
 \begin{equation}
   \mathrm{RoPE}(\mathbf{u}, m) = \big(\mathbf{u}_1 \odot \cos(m\boldsymbol{\omega}) - \mathbf{u}_2 \odot \sin(m\boldsymbol{\omega}),\; \mathbf{u}_2 \odot \cos(m\boldsymbol{\omega}) + \mathbf{u}_1 \odot \sin(m\boldsymbol{\omega})\big).
 \end{equation}
 
-\paragraph{2. Grouped-Query Causal Self-Attention (GQA).}
-In \texttt{llm/models/attention.py}, we decouple query head count $H = 12$ from key-value head count $H_{\text{kv}} = 4$ ($d_h = d_{\text{model}} / H = 64$), yielding a 3:1 GQA ratio~\cite{ainslie2023gqa}. Bias-free projections map $\mathbf{W}_Q \in \mathbb{R}^{d_{\text{model}} \times H d_h}$ and $\mathbf{W}_K, \mathbf{W}_V \in \mathbb{R}^{d_{\text{model}} \times H_{\text{kv}} d_h}$, cutting KV-cache memory by $3\times$ and attention projection parameters by 33\%. Attention is dispatched natively via PyTorch's \texttt{F.scaled\_dot\_product\_attention(..., is\_causal=True, enable\_gqa=True)} with FlashAttention~\cite{dao2022flashattention}.
+\paragraph{Grouped-Query Causal Self-Attention (GQA).}
+In \texttt{llm/models/attention.py}, each block uses $H = 12$ query heads and $H_{\text{kv}} = 4$ key-value heads ($d_h = d_{\text{model}} / H = 64$, a 3:1 GQA ratio~\cite{ainslie2023gqa}). Bias-free projections $\mathbf{W}_Q \in \mathbb{R}^{d_{\text{model}} \times H d_h}$ and $\mathbf{W}_K, \mathbf{W}_V \in \mathbb{R}^{d_{\text{model}} \times H_{\text{kv}} d_h}$ reduce KV-cache memory by $3\times$. Causal attention is executed via PyTorch's fused \texttt{F.scaled\_dot\_product\_attention(..., is\_causal=True, enable\_gqa=True)} for automatic FlashAttention~\cite{dao2022flashattention} dispatch.
 
-\paragraph{3. SwiGLU Feed-Forward Experts.}
-Every dense MLP and MoE expert (\texttt{llm/models/mlp.py}) replaces the two-layer GELU FFN with a bias-free SwiGLU gated network~\cite{shazeer2020glu}:
+\paragraph{SwiGLU Experts and Sparse Top-2 MoE.}
+Each Transformer block (\texttt{llm/models/block.py}) replaces a dense feed-forward layer with a \texttt{MoELayer} (\texttt{llm/models/moe.py}) comprising a bias-free linear router $\mathbf{W}_r \in \mathbb{R}^{d_{\text{model}} \times E}$ and $E = 8$ independent bias-free SwiGLU~\cite{shazeer2020glu} experts (\texttt{llm/models/mlp.py}):
 \begin{equation}
-  \mathrm{SwiGLU}(\mathbf{u}) = \mathrm{Dropout}\!\left(\big(\mathrm{SiLU}(\mathbf{u}\mathbf{W}_{\text{gate}}) \odot (\mathbf{u}\mathbf{W}_{\text{up}})\big)\mathbf{W}_{\text{down}}\right),
+  \mathrm{Expert}_i(\mathbf{u}) = \mathrm{Dropout}\!\left(\big(\mathrm{SiLU}(\mathbf{u}\mathbf{W}_{\text{gate}}^{(i)}) \odot (\mathbf{u}\mathbf{W}_{\text{up}}^{(i)})\big)\mathbf{W}_{\text{down}}^{(i)}\right), \qquad d_{\text{ff}} = 1{,}536.
 \end{equation}
-with $\mathbf{W}_{\text{gate}}, \mathbf{W}_{\text{up}} \in \mathbb{R}^{d_{\text{model}} \times d_{\text{ff}}}$ and $\mathbf{W}_{\text{down}} \in \mathbb{R}^{d_{\text{ff}} \times d_{\text{model}}}$ ($d_{\text{ff}} = 1{,}536$ per expert in the \texttt{moe} preset, keeping active FFN compute comparable to a dense $d_{\text{ff}} = 3{,}072$ layer when $k=2$ experts are active).
-
-\paragraph{4. Sparse Top-2 Mixture-of-Experts (MoE) \& Stabilization Losses.}
-In \texttt{llm/models/moe.py}, each Transformer block replaces its dense FFN with a \texttt{MoELayer} containing a bias-free linear router $\mathbf{W}_r \in \mathbb{R}^{d_{\text{model}} \times E}$ and $E = 8$ independent SwiGLU experts. For each token hidden state $\mathbf{u}$, router logits $\mathbf{z} = \mathbf{W}_r \mathbf{u}$ and probabilities $\mathbf{p} = \mathrm{softmax}(\mathbf{z})$ are computed in \texttt{float32} for mixed-precision stability. The router selects the top-$k$ ($k=2$) experts $\mathcal{T}(\mathbf{u})$, renormalizes their weights $\tilde{w}_i = p_i / \sum_{j \in \mathcal{T}(\mathbf{u})} p_j$, and dispatches tokens via a single sorted permutation (\texttt{torch.argsort}) plus one \texttt{torch.bincount} host synchronization (eliminating $E$ separate tensor scans):
+For each token hidden state $\mathbf{u}$, router logits $\mathbf{z} = \mathbf{W}_r \mathbf{u}$ and probabilities $\mathbf{p} = \mathrm{softmax}(\mathbf{z})$ are computed in \texttt{float32}. The router selects the top-$k$ ($k=2$) experts $\mathcal{T}(\mathbf{u})$, renormalizes their weights $\tilde{w}_i = p_i / \sum_{j \in \mathcal{T}(\mathbf{u})} p_j$, and dispatches tokens via a single sorted permutation (\texttt{torch.argsort}) plus one \texttt{torch.bincount} host synchronization (eliminating $E$ separate tensor scans):
 \begin{equation}
   \mathrm{MoE}(\mathbf{u}) = \sum_{i \in \mathcal{T}(\mathbf{u})} \tilde{w}_i \, \mathrm{Expert}_i(\mathbf{u}).
 \end{equation}
-To prevent expert collapse and router logit divergence in \texttt{bfloat16}, each MoE layer computes the Switch Transformer load-balancing loss~\cite{fedus2022switch} combined with the ST-MoE router $z$-loss~\cite{zoph2022stmoe}:
+To prevent expert collapse and router logit divergence in mixed precision, each MoE layer computes the Switch Transformer load-balancing loss~\cite{fedus2022switch} combined with the ST-MoE router $z$-loss~\cite{zoph2022stmoe}:
 \begin{equation}
   \mathcal{L}_{\text{aux}}^{(\ell)} = E \sum_{i=1}^{E} f_i P_i \;+\; \alpha_z \, \frac{1}{BT} \sum_{n=1}^{BT} \left(\log \sum_{i=1}^{E} e^{z_{n,i}}\right)^2,
 \end{equation}
-where $f_i$ is the fraction of token-to-expert assignments routed to expert $i$, $P_i$ is the mean router probability assigned to expert $i$, and $\alpha_z = 10^{-3}$. The total training objective adds the layer-averaged auxiliary loss scaled by $\alpha_{\text{aux}} = 0.01$:
+where $f_i$ is the fraction of token-to-expert assignments routed to expert $i$, $P_i$ is the mean router probability for expert $i$, and $\alpha_z = 10^{-3}$. The total training objective adds the layer-averaged auxiliary loss weighted by $\alpha_{\text{aux}} = 0.01$:
 \begin{equation}
   \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{CE}} + \alpha_{\text{aux}} \cdot \frac{1}{L} \sum_{\ell=1}^{L} \mathcal{L}_{\text{aux}}^{(\ell)}.
 \end{equation}
+
+\paragraph{Weight-Tied LM Head and Depth-Scaled Initialization.}
+After $\mathbf{h}_{\text{out}} = \mathrm{RMSNorm}_{\text{final}}(\mathbf{h}^{(L)})$, logits are projected via weight tying~\cite{press2017tying}: $\mathbf{Z} = \mathbf{h}_{\text{out}}\mathbf{W}_e^\top$. All linear and embedding weights are initialized from $\mathcal{N}(0, 0.02^2)$, while residual projections (\texttt{output\_proj.weight} and every expert's \texttt{down\_proj.weight}) are depth-scaled by $1/\sqrt{2L}$~\cite{radford2019language} ($\sigma_{\text{resid}} \approx 0.00408$ for $L=12$).
 
 \begin{figure}[t]
   \centering
@@ -144,233 +151,211 @@ where $f_i$ is the fraction of token-to-expert assignments routed to expert $i$,
     \draw[arr] (add1.north) ++(0,0.10) -- ++(2.35,0) |- (add2.east);
 
     \begin{scope}[on background layer]
-      \node[draw=black!50, dashed, rounded corners=4pt, fill=gray!3, inner sep=7pt, fit=(n1) (sa) (add1) (n2) (ffn) (add2) (bin) (bout), label={[font=\scriptsize\bfseries]above:Single v2 MoE Transformer Block ($\times L = 12$)}] (zoombox) {};
+      \node[draw=black!50, dashed, rounded corners=4pt, fill=gray!3, inner sep=7pt, fit=(n1) (sa) (add1) (n2) (ffn) (add2) (bin) (bout), label={[font=\scriptsize\bfseries]above:Single MoE Transformer Block ($\times L = 12$)}] (zoombox) {};
     \end{scope}
 
     \draw[dotted, thick, black!55] (blocks.north east) -- (zoombox.north west);
     \draw[dotted, thick, black!55] (blocks.south east) -- (zoombox.south west);
   \end{tikzpicture}
-  \caption{Modernized v2 Sparse MoE decoder-only Transformer architecture (\texttt{llm/models/}). Left: end-to-end forward pass with weight-tied embeddings and RoPE buffers. Right: internal Pre-Norm \texttt{TransformerBlock} combining \texttt{float32}-upcast \texttt{RMSNorm}, 3:1 GQA with RoPE and FlashAttention SDPA, and a Top-2 Sparse MoE layer over 8 SwiGLU experts with Switch load-balancing and ST-MoE router $z$-loss.}
+  \caption{Sparse MoE decoder-only Transformer architecture (\texttt{llm/models/}). Left: end-to-end forward pass with weight-tied embeddings and RoPE buffers. Right: internal Pre-Norm \texttt{TransformerBlock} combining \texttt{float32}-upcast \texttt{RMSNorm}, 3:1 GQA with RoPE and FlashAttention SDPA, and a Top-2 Sparse MoE layer over 8 SwiGLU experts.}
   \label{fig:architecture}
 \end{figure}
 
 \subsection{Architecture Presets and Exact Parameter Breakdown}
 
-Table~\ref{tab:arch} compares our v1 dense \texttt{gpt2} baseline against the new v2 \texttt{moe-small} (dev) and \texttt{moe} (trained) presets, computed directly via \texttt{GPT.count\_parameters()}. By pairing GQA (cutting attention parameters from 2.36M to 1.57M per layer) with 8 SwiGLU experts (top-2 active), the \texttt{moe} preset provides \textbf{383.28M total parameters} ($3.47\times$ v1) at only \textbf{128.48M active parameters per token} ($1.16\times$ v1).
+Table~\ref{tab:arch} reports exact layer-wise parameter counts for both presets in \texttt{GPTConfig.from\_preset()} (\texttt{llm/models/config.py}), verified via \texttt{GPT.count\_parameters()}. In the trained \texttt{moe} preset, each token activates 128.48M parameters (33.5\% of the 383.28M total).
 
 \begin{table}[t]
-  \caption{Architectural evolution and exact parameter breakdown comparing v1 dense \texttt{gpt2} against v2 Sparse MoE presets (\texttt{moe-small} and \texttt{moe}).}
+  \caption{Architectural hyperparameters and exact parameter breakdown for the \texttt{moe-small} (dev) and \texttt{moe} (trained) presets in \texttt{llm/models/config.py}.}
   \label{tab:arch}
   \centering
   \scriptsize
-  \setlength{\tabcolsep}{4pt}
-  \begin{tabular}{lrrr}
+  \setlength{\tabcolsep}{6pt}
+  \begin{tabular}{lrr}
     \toprule
-    \textbf{Specification} & \textbf{v1 \texttt{gpt2} (Dense)} & \textbf{v2 \texttt{moe-small} (Dev)} & \textbf{v2 \texttt{moe} (Trained)} \\
+    \textbf{Specification} & \textbf{\texttt{moe-small} (Dev)} & \textbf{\texttt{moe} (Trained)} \\
     \midrule
-    Vocabulary ($V$) / Context ($T_{\max}$) & 32,000 / 1,024 & 32,000 / 1,024 & 32,000 / 2,048 \\
-    Positional Encoding & Learned Abs.\ Emb & RoPE ($\theta=10^4$) & RoPE ($\theta=10^4$) \\
-    $d_{\text{model}}$ / Layers ($L$) & 768 / 12 & 512 / 6 & 768 / 12 \\
-    Heads ($H$ : $H_{\text{kv}}$) & 12 : 12 (MHA) & 8 : 4 (GQA 2:1) & 12 : 4 (GQA 3:1) \\
-    FFN / Experts ($E$, top-$k$) & Dense GELU ($d_{\text{ff}}=3072$) & SwiGLU ($1024$, 4E top-2) & SwiGLU ($1536$, 8E top-2) \\
-    Norm / Bias / Dropout & Pre-RMSNorm / False / 0.0 & Pre-RMSNorm / False / 0.0 & Pre-RMSNorm / False / 0.0 \\
+    Vocabulary ($V$) / Context ($T_{\max}$) & 32,000 / 1,024 & 32,000 / 2,048 \\
+    Positional Encoding & RoPE ($\theta=10{,}000$) & RoPE ($\theta=10{,}000$) \\
+    $d_{\text{model}}$ / Layers ($L$) & 512 / 6 & 768 / 12 \\
+    Heads ($H$ : $H_{\text{kv}}$) / $d_h$ & 8 : 4 (GQA 2:1) / 64 & 12 : 4 (GQA 3:1) / 64 \\
+    Experts ($E$, top-$k$) / SwiGLU $d_{\text{ff}}$ & 4 experts, top-2 / 1,024 & 8 experts, top-2 / 1,536 \\
+    Norm / Bias / Dropout & Pre-RMSNorm / False / 0.0 & Pre-RMSNorm / False / 0.0 \\
+    Aux loss ($\alpha_{\text{aux}}$) / Router $z$-loss ($\alpha_z$) & 0.01 / $10^{-3}$ & 0.01 / $10^{-3}$ \\
     \midrule
-    Token embeddings (tied)      & 24,576,000   & 16,384,000   & 24,576,000 \\
-    Positional embeddings        & 786,432      & 0 (RoPE)     & 0 (RoPE) \\
-    All $L$ Attention + Norms    & 28,329,984   & 4,724,736    & 18,892,800 \\
-    All $L$ Routers              & 0            & 12,288       & 73,728 \\
-    All $L$ FFN / Experts (Total) & 56,623,104  & 37,748,736   & 339,738,624 \\
-    All $L$ FFN / Experts (Active) & 56,623,104 & 18,874,368   & 84,934,656 \\
-    Final normalization          & 768          & 512          & 768 \\
+    Token embeddings (weight-tied) & 16,384,000   & 24,576,000 \\
+    All $L$ Attention + Norms      & 4,724,736    & 18,892,800 \\
+    All $L$ Routers                & 12,288       & 73,728 \\
+    All $L$ SwiGLU Experts (Total) & 37,748,736   & 339,738,624 \\
+    All $L$ SwiGLU Experts (Active / tok) & 18,874,368 & 84,934,656 \\
+    Final \texttt{RMSNorm}         & 512          & 768 \\
     \midrule
-    \textbf{Non-emb total ($N_{\text{non-emb}}$)} & \textbf{84,953,856} & \textbf{42,486,272} & \textbf{358,705,920} \\
-    \textbf{Total unique params ($N$)} & \textbf{110,316,288} & \textbf{58,870,272} & \textbf{383,281,920} \\
-    \textbf{Active params/token ($N_{\text{act}}$)} & \textbf{110,316,288} & \textbf{39,995,904} & \textbf{128,477,952} \\
+    \textbf{Non-embedding total ($N_{\text{non-emb}}$)} & \textbf{42,486,272} & \textbf{358,705,920} \\
+    \textbf{Total unique parameters ($N$)} & \textbf{58,870,272} & \textbf{383,281,920} \\
+    \textbf{Active parameters / token ($N_{\text{act}}$)} & \textbf{39,995,904} & \textbf{128,477,952} \\
     \bottomrule
   \end{tabular}
 \end{table}
 
-\section{Pre-Training Data, Methodology, and Empirical Results (v1 vs.\ v2)}
+\section{Pre-Training Data and Methodology}
 \label{sec:pretraining}
 
-\subsection{Zero-JSONL Resumable Blended Corpus: Wikipedia FR + FineWeb-2 FR}
+\subsection{Zero-JSONL Resumable Corpus: Wikipedia FR + FineWeb-2 FR}
 
-In v1, we streamed 2,000,000 French web documents from \texttt{HuggingFaceFW/fineweb-2}~\cite{penedo2024fineweb} (\texttt{fra\_Latn}) through \texttt{scripts/prepare\_fineweb\_resumable.py}, training a 32,000-token Byte-Level BPE tokenizer~\cite{sennrich2016bpe} (\texttt{<|endoftext|>}, \texttt{<|pad|>}) on 25,000 documents and serializing \texttt{np.uint16} shards atomically to Google Drive.
-
-For v2, we substantially upgraded both data quality and scale in \texttt{scripts/prepare\_fineweb\_resumable.py}:
+To maximize factual density and linguistic diversity in French while bypassing Apache Arrow 32-bit string offset overflows ($>2\text{ GiB}$) and Colab VM preemptions, \texttt{scripts/prepare\_fineweb\_resumable.py} streams directly from HuggingFace Hub without writing intermediate JSONL files:
 \begin{itemize}
-  \item \textbf{High-Quality Encyclopedic + Web Mixture:} We blend the complete French Wikipedia (\texttt{wikimedia/wikipedia}, \texttt{20231101.fr}, $\approx 2.56\text{M}$ articles, $\approx 1.2\text{B}$ tokens) with 6,000,000 streamed documents from FineWeb-2 FR ($\approx 4.5\text{B}$ tokens), yielding $\approx 5.7\text{B}$ total tokens.
-  \item \textbf{Expanded BPE Training \& Resumable Shards:} The dedicated 32k French BPE tokenizer is trained on 50,000 documents (up from 25,000). Both corpora are encoded in parallel Rust batches (\texttt{encode\_batch(4096)}), persisted every 250,000 documents as atomic \texttt{uint16} shards on Google Drive, and assembled into contiguous \texttt{train.bin} (99.0\%) and \texttt{val.bin} (1.0\%, \textbf{64,790,528 tokens} / 31,636 sequences of $T_{\max}=2{,}048$).
+  \item \textbf{Blended French Corpus:} Combines the complete French Wikipedia (\texttt{wikimedia/wikipedia}, \texttt{20231101.fr}, $\approx 2.56\text{M}$ articles, $\approx 1.2\text{B}$ tokens) with 6,000,000 streamed documents from \texttt{HuggingFaceFW/fineweb-2}~\cite{penedo2024fineweb} (\texttt{fra\_Latn}, $\approx 4.5\text{B}$ tokens), totaling $\approx 5.7\text{B}$ tokens.
+  \item \textbf{Dedicated 32k Byte-Level BPE Tokenizer:} Trained on 50,000 streamed documents using Rust-backed \texttt{tokenizers}~\cite{sennrich2016bpe} (\texttt{min\_frequency=2}, special tokens \texttt{<|endoftext|>} and \texttt{<|pad|>}), guaranteeing zero \texttt{<unk>} tokens across French diacritics.
+  \item \textbf{Atomic Sharded \texttt{uint16} Memmap:} Documents are encoded in parallel Rust batches (\texttt{encode\_batch(4096)}), delimited by \texttt{<|endoftext|>}, persisted every 250,000 documents as atomic \texttt{uint16} shards (\texttt{.tmp} + \texttt{os.replace()}) on Google Drive, and assembled into contiguous \texttt{train.bin} (99.0\%) and \texttt{val.bin} (1.0\%, \textbf{64,790,528 tokens} / 31,636 non-overlapping sequences of $T_{\max} = 2{,}048$) loaded via zero-copy \texttt{TokenMemmapDataset}.
 \end{itemize}
 
-\subsection{Training Configuration on NVIDIA A100-SXM4-40GB}
+\subsection{Pre-Training Configuration on NVIDIA A100-SXM4-40GB}
 
-Both v1 and v2 pre-training runs executed on a single \textbf{NVIDIA A100-SXM4-40GB} GPU using \texttt{bf16}+TF32 mixed precision, \texttt{torch.compile()}, fused CUDA \texttt{AdamW}~\cite{loshchilov2019adamw} ($\beta_1 = 0.9, \beta_2 = 0.95$, weight decay $\lambda = 0.1$ strictly on $\ge$2D tensors, $L_2$ grad clip $1.0$), linear warmup ($1{,}000$ steps) to $\eta_{\max} = 3\times 10^{-4}$, and cosine decay to $\eta_{\min} = 3\times 10^{-5}$ (Table~\ref{tab:hparams}). For v2, doubling $T_{\max}$ to 2,048 while maintaining an effective batch size of 64 sequences (\texttt{batch\_size=8}, \texttt{grad\_accum=8} on A100-40GB) yields \textbf{131,072 tokens/step}, so 45,000 optimizer steps process:
+The entire 45,000-step pre-training run of the 383.3M MoE model was executed on a single \textbf{NVIDIA A100-SXM4-40GB} GPU via \texttt{notebooks/colab\_pretrain.ipynb} and \texttt{scripts/train.py}. Maintaining an effective batch size of 64 sequences (\texttt{batch\_size=8}, \texttt{grad\_accum=8}) at $T_{\max} = 2{,}048$ processes \textbf{131,072 tokens/step}:
 \begin{equation}
-  D_{\text{v2}} = 45{,}000 \times 131{,}072 = 5.898 \times 10^9\text{ tokens} \quad (D_{\text{v2}} / N_{\text{act}} = 45.9,\; D_{\text{v2}} / N_{\text{total}} = 15.4).
+  D_{\text{total}} = 45{,}000 \times 131{,}072 = 5.898 \times 10^9\text{ tokens} \quad (D_{\text{total}} / N_{\text{act}} = 45.9,\; D_{\text{total}} / N_{\text{total}} = 15.4).
 \end{equation}
+Optimization uses fused CUDA \texttt{AdamW}~\cite{loshchilov2019adamw} ($\beta_1 = 0.9, \beta_2 = 0.95$, decoupled weight decay $\lambda = 0.1$ strictly on $\ge$2D tensors, $L_2$ gradient clipping $1.0$), linear warmup ($1{,}000$ steps) to $\eta_{\max} = 3\times 10^{-4}$, cosine decay to $\eta_{\min} = 3\times 10^{-5}$, \texttt{bf16}+TF32 mixed precision, and \texttt{torch.compile()}. Checkpoints are saved atomically to Google Drive every 500 steps (\texttt{--keep-checkpoints 3}, \texttt{--resume auto}), culminating in \texttt{ckpt\_step\_44999.pt}. Table~\ref{tab:hparams} summarizes the training hyperparameters and the hardware-adaptive Colab batching matrix.
 
 \begin{table}[t]
-  \caption{Unified hyperparameters for v1 Dense Pre-Training, v1 SFT, and v2 Sparse MoE Pre-Training, all executed on NVIDIA A100-SXM4-40GB.}
+  \caption{Pre-training hyperparameters for the 383.3M MoE model on NVIDIA A100-SXM4-40GB (top) and hardware-adaptive Colab micro-batching matrix (bottom).}
   \label{tab:hparams}
   \centering
   \scriptsize
-  \setlength{\tabcolsep}{3.5pt}
-  \begin{tabular}{llll}
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{ll|ll}
     \toprule
-    \textbf{Hyperparameter} & \textbf{v1 Pre-Train (110M)} & \textbf{v1 SFT (110M)} & \textbf{v2 MoE Pre-Train (383M/128M)} \\
+    \textbf{Hyperparameter} & \textbf{Value} & \textbf{Hyperparameter} & \textbf{Value} \\
     \midrule
-    Source dataset & FineWeb-2 FR (2M docs) & \texttt{french\_instruct} (45k) & Wiki FR (full) + FineWeb-2 FR (6M) \\
-    Context length ($T_{\max}$) & 1,024 & $\le 1{,}024$ (dynamic pad) & 2,048 (RoPE) \\
-    Tokens seen / Steps & 2.62B tok / 40,000 steps & 2 epochs / 2,730 steps & 5.90B tok / 45,000 steps \\
-    A100-40GB Batch (B $\times$ Acc) & $16 \times 4 = 64$ (65.5k tok) & $16 \times 2 = 32$ seqs & $8 \times 8 = 64$ (131.1k tok) \\
-    Optimizer / Weight decay & Fused AdamW / 0.1 & Fused AdamW / 0.01 & Fused AdamW / 0.1 \\
-    Peak LR $\to$ Min LR & $3\times 10^{-4} \to 3\times 10^{-5}$ & $3\times 10^{-5} \to 3\times 10^{-6}$ & $3\times 10^{-4} \to 3\times 10^{-5}$ \\
-    Warmup / Dropout & 1,000 steps / 0.0 & 136 steps / 0.05 & 1,000 steps / 0.0 \\
-    Aux / Router $z$-loss & --- & --- & $\alpha_{\text{aux}}=0.01$, $\alpha_z=10^{-3}$ \\
-    Precision / Compile & \texttt{bf16}+TF32 / On & \texttt{bf16}+TF32 / Dynamic & \texttt{bf16}+TF32 / On \\
+    Corpus & Wiki FR (full) + FineWeb-2 (6M) & Optimizer & Fused \texttt{AdamW} ($\beta = 0.9, 0.95$) \\
+    Train / Val split & 99.0\% / 1.0\% (64.79M val tok) & Weight decay / Grad clip & 0.1 ($\ge$2D only) / 1.0 \\
+    Context length ($T_{\max}$) & 2,048 (RoPE) & Peak LR $\to$ Min LR & $3\times 10^{-4} \to 3\times 10^{-5}$ \\
+    Total steps / Tokens & 45,000 steps / 5.90B tokens & Schedule / Warmup & Linear + Cosine / 1,000 steps \\
+    A100-40GB Batch & $8 \times 8 = 64$ (131,072 tok/step) & Aux / Router $z$-loss & $\alpha_{\text{aux}}=0.01$, $\alpha_z=10^{-3}$ \\
+    Precision / Compile & \texttt{bf16}+TF32 / \texttt{torch.compile} & Eval / Save interval & 250 / 500 steps (atomic Drive) \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{0.55em}
+
+  \begin{tabular}{lccccc}
+    \toprule
+    \textbf{Colab GPU Tier} & \textbf{SM} & \textbf{Precision / Compile} & \textbf{Micro-Batch ($B$)} & \textbf{Grad Accum} & \textbf{Tokens / Step} \\
+    \midrule
+    A100 (80\,GB) & 8.0 & \texttt{bf16}+TF32 / On  & 16 & 4  & 131,072 \\
+    \textbf{A100 (40\,GB) [Used]} & \textbf{8.0} & \textbf{\texttt{bf16}+TF32 / On} & \textbf{8} & \textbf{8} & \textbf{131,072} \\
+    L4 (24\,GB)   & 8.9 & \texttt{bf16}+TF32 / On  & 4  & 16 & 131,072 \\
+    T4 (16\,GB)   & 7.5 & \texttt{fp16}+Scaler / Off & 2  & 32 & 131,072 \\
     \bottomrule
   \end{tabular}
 \end{table}
 
-\subsection{Empirical Results: v1 Dense Baseline vs.\ v2 Sparse MoE}
+\section{Empirical Validation and MoE Routing Diagnostics}
+\label{sec:results}
 
-\paragraph{v1 Dense Baseline (A100-40GB).}
-As recorded in \texttt{checkpoints/v1/log.txt}, the 110.3M dense model sustained \textbf{184,292~tokens/s} (36.8\% exact PaLM MFU~\cite{chowdhery2022palm}, $\approx 3.61$~hours total) and converged monotonically from \texttt{val\_loss = 3.6316} (step 4,250) to \textbf{3.0304} (PPL~\textbf{20.71}, generalization gap 0.0954~nats) at \texttt{ckpt\_step\_39999.pt} (Figure~\ref{fig:curves}a).
+We evaluated the final pre-trained checkpoint (\texttt{checkpoints/v2/ckpt\_step\_44999.pt}) on a stratified sample of 128 uniformly strided sequences (\textbf{262,144 tokens}) spanning the entire 64.79M-token validation binary (\texttt{data/processed/v2/val.bin}). Evaluation ran locally in \texttt{float16} on an Apple Silicon M3 (16\,GB unified memory, PyTorch MPS backend), completing in 47.79~seconds at \textbf{5,484.8~tokens/s}. A companion notebook (\texttt{notebooks/colab\_eval.ipynb}) is provided for full-pass evaluation over all 31,636 validation sequences on Colab T4/L4 GPUs.
 
-\paragraph{v2 Sparse MoE Validation \& Router Health (Apple Silicon M3 MPS).}
-To rigorously evaluate the final v2 MoE checkpoint (\texttt{checkpoints/v2/ckpt\_step\_44999.pt}, 45,000 steps on A100-40GB), we ran a stratified evaluation across 128 uniformly strided sequences (\textbf{262,144 tokens}) spanning the entire 64.79M-token \texttt{data/processed/v2/val.bin} in \texttt{float16} on a MacBook Air M3 (16\,GB unified memory, PyTorch MPS backend, completing in 47.79s at \textbf{5,484.8~tokens/s}). Table~\ref{tab:results} summarizes the quantitative leap:
+Table~\ref{tab:results} and Figure~\ref{fig:eval} present the quantitative findings:
 \begin{itemize}
-  \item \textbf{Substantial Perplexity Reduction:} Pure next-token cross-entropy drops to \textbf{2.6944 $\pm$ 0.0397} (perplexity \textbf{14.80}), a \textbf{$-0.3360$~nat} / \textbf{$-28.5\%$} perplexity improvement over v1 (20.71), while simultaneously doubling the context window to 2,048 tokens.
-  \item \textbf{Next-Token Accuracy:} The v2 MoE model achieves \textbf{45.37\%} Top-1 and \textbf{68.25\%} Top-5 next-token prediction accuracy across the unseen French validation corpus.
-  \item \textbf{Healthy MoE Load Balancing (Zero Collapse):} Across all 12 MoE layers (96 experts total), the auxiliary loss contribution is \textbf{0.0105} (raw $\mathcal{L}_{\text{aux}} \approx 1.05$, near the theoretical uniform optimum of $1.00$). Expert dispatch fractions average 12.5\% with a mean per-layer standard deviation of just \textbf{2.77\%} (minimum expert load \textbf{4.20\%}, maximum \textbf{22.73\%}), confirming that Switch load-balancing and ST-MoE $z$-loss completely prevented expert collapse.
+  \item \textbf{Language Modeling Performance:} Pure next-token cross-entropy reaches \textbf{2.6944 $\pm$ 0.0397} (perplexity \textbf{14.80}), with \textbf{45.37\%} Top-1 and \textbf{68.25\%} Top-5 next-token accuracy across unseen French Wikipedia and FineWeb-2 text.
+  \item \textbf{Effective 2,048-Token RoPE Context Scaling:} Figure~\ref{fig:eval}a plots cross-entropy loss across 32 position bins (64 tokens each). Loss drops sharply from \textbf{3.3226} in positions 0--64 to \textbf{2.6530} in positions 1,984--2,048 ($-0.67$~nats), demonstrating that RoPE and 3:1 GQA effectively exploit the full 2,048-token context window.
+  \item \textbf{Collapse-Free MoE Load Balancing:} Across all 12 layers (96 experts total), the weighted auxiliary loss contribution is \textbf{0.0105} (raw $\mathcal{L}_{\text{aux}} \approx 1.05$, very close to the theoretical uniform optimum of $1.00$). As shown in Figure~\ref{fig:eval}b, mean expert utilization across layers ranges tightly from \textbf{11.44\%} to \textbf{13.95\%} around the 12.5\% uniform ideal (mean per-layer std \textbf{2.77\%}, global min 4.20\%, max 22.73\%), confirming zero dead experts and stable routing.
 \end{itemize}
 
 \begin{figure}[t]
   \centering
   \begin{tikzpicture}
-    % Left panel: v1 Pre-training
+    % Left panel: Per-position loss across 2048-token RoPE window
     \begin{axis}[
-      name=pretrain,
+      name=posplot,
       width=0.48\linewidth,
       height=4.5cm,
-      title={\footnotesize\bfseries (a) v1 Pre-Training (110M Dense, 2.62B tok)},
-      xlabel={\scriptsize Optimizer Step ($\times 10^3$)},
+      title={\footnotesize\bfseries (a) Loss vs.\ Token Position (RoPE $T_{\max}=2048$)},
+      xlabel={\scriptsize Sequence Position (token index)},
       ylabel={\scriptsize Cross-Entropy Loss (nats)},
-      xmin=4, xmax=40,
-      ymin=2.60, ymax=3.75,
+      xmin=0, xmax=2048,
+      ymin=2.55, ymax=3.45,
+      xtick={0,512,1024,1536,2048},
       grid=major,
       grid style={dashed, gray!25},
       tick label style={font=\scriptsize},
-      legend style={font=\tiny, at={(0.98,0.98)}, anchor=north east, draw=gray!50, fill=white, fill opacity=0.85},
       every axis title/.style={at={(0.5,1.03)}, anchor=south}
     ]
-      \addplot[color=blue!35, line width=0.5pt] table[x=step, y=ema_loss] {data/pretrain_train.dat};
-      \addlegendentry{v1 Train (EMA)}
-      \addplot[color=blue!75!black, line width=1.1pt] table[x=step, y=val_loss] {data/pretrain_eval.dat};
-      \addlegendentry{v1 Val loss}
-      \addplot[color=orange!85!black, dashed, line width=1.0pt, domain=4:40] {2.6944};
-      \addlegendentry{v2 MoE Final Val (2.694)}
-      \node[anchor=south east, font=\tiny, text=blue!75!black] at (axis cs:39.8,3.06) {v1: 3.030 (PPL 20.71)};
-      \node[anchor=south east, font=\tiny, text=orange!85!black] at (axis cs:39.8,2.71) {v2 MoE: 2.694 (PPL 14.80)};
+      \addplot[color=blue!75!black, line width=1.1pt, mark=*, mark size=0.9pt] table[x=pos, y=loss] {data/moe_pos_loss.dat};
+      \addplot[color=red!70!black, dashed, line width=0.8pt, domain=0:2048] {2.6944};
+      \node[anchor=north east, font=\tiny, text=blue!75!black] at (axis cs:2020,3.38) {Pos 0--64: 3.323};
+      \node[anchor=south east, font=\tiny, text=red!70!black] at (axis cs:2020,2.72) {Mean: 2.694 (PPL 14.80)};
     \end{axis}
 
-    % Right panel: v1 SFT
+    % Right panel: Expert load distribution across 8 experts
     \begin{axis}[
-      at={(pretrain.east)},
+      at={(posplot.east)},
       anchor=west,
       xshift=1.15cm,
       width=0.48\linewidth,
       height=4.5cm,
-      title={\footnotesize\bfseries (b) v1 SFT (\texttt{french\_instruct}, 2 Epochs)},
-      xlabel={\scriptsize Optimizer Step},
-      ylabel={\scriptsize Masked Assistant Loss (nats)},
-      xmin=0, xmax=2730,
-      ymin=1.60, ymax=2.42,
+      ybar,
+      bar width=9pt,
+      title={\footnotesize\bfseries (b) Mean Expert Load Across 12 Layers},
+      xlabel={\scriptsize Expert Index ($E = 8$, Top-2 Routing)},
+      ylabel={\scriptsize Dispatched Tokens (\%)},
+      xmin=-0.6, xmax=7.6,
+      ymin=0, ymax=18,
+      xtick={0,1,2,3,4,5,6,7},
       grid=major,
       grid style={dashed, gray!25},
       tick label style={font=\scriptsize},
-      legend style={font=\tiny, at={(0.98,0.98)}, anchor=north east, draw=gray!50, fill=white, fill opacity=0.85},
       every axis title/.style={at={(0.5,1.03)}, anchor=south}
     ]
-      \addplot[color=teal!40, line width=0.5pt] table[x=step, y=ema_loss] {data/sft_train.dat};
-      \addlegendentry{v1 SFT Train (EMA)}
-      \addplot[color=teal!75!black, line width=1.1pt, mark=*, mark size=0.8pt] table[x=step, y=val_loss] {data/sft_eval.dat};
-      \addlegendentry{v1 SFT Val loss}
-      \draw[dashed, red!65!black, line width=0.7pt] (axis cs:1365,1.60) -- (axis cs:1365,2.42);
-      \node[anchor=north west, font=\tiny, text=red!65!black] at (axis cs:1380,2.39) {Epoch 1};
-      \node[anchor=south east, font=\tiny, text=teal!75!black] at (axis cs:2700,1.95) {Best: 1.917 (PPL 6.80)};
+      \addplot[fill=teal!55, draw=teal!80!black] table[x=expert, y=mean_pct] {data/moe_expert_load.dat};
+      \addplot[color=orange!85!black, dashed, line width=1.0pt, domain=-0.6:7.6] {12.5};
+      \node[anchor=south east, font=\tiny, text=orange!85!black] at (axis cs:7.5,14.8) {Uniform ideal: 12.5\%};
     \end{axis}
   \end{tikzpicture}
-  \caption{Empirical loss trajectories on NVIDIA A100-SXM4-40GB. (a)~v1 dense pre-training (\texttt{val\_loss = 3.0304}, PPL~20.71) compared against the final v2 Sparse MoE validation loss (\texttt{2.6944}, PPL~14.80, dashed orange line). (b)~v1 Phase~1 SFT on \texttt{french\_instruct} (\texttt{val\_loss = 1.9168} best / \texttt{1.9172} final, PPL~6.80).}
-  \label{fig:curves}
+  \caption{Empirical diagnostics of the pre-trained 383.3M MoE model (\texttt{ckpt\_step\_44999.pt}) on 262,144 stratified validation tokens. (a)~Cross-entropy decreases monotonically with sequence position (3.3226 $\to$ 2.6530), confirming effective 2,048-token RoPE context utilization. (b)~Mean token dispatch across the 8 experts stays tightly centered around the 12.5\% uniform ideal (11.44\%--13.95\%), confirming collapse-free routing.}
+  \label{fig:eval}
 \end{figure}
 
 \begin{table}[t]
-  \caption{Quantitative empirical summary comparing v1 Dense Pre-Training, v1 SFT, and v2 Sparse MoE Pre-Training (trained on NVIDIA A100-SXM4-40GB).}
+  \caption{Quantitative validation summary of \texttt{checkpoints/v2/ckpt\_step\_44999.pt} (383.3M total / 128.5M active MoE, pre-trained on A100-SXM4-40GB, evaluated on M3 MPS \texttt{float16}).}
   \label{tab:results}
   \centering
   \scriptsize
-  \setlength{\tabcolsep}{4pt}
-  \begin{tabular}{lccc}
+  \begin{tabular}{lc}
     \toprule
-    \textbf{Metric} & \textbf{v1 Pre-Train (110M)} & \textbf{v1 SFT (110M)} & \textbf{v2 MoE Pre-Train (383M/128M)} \\
+    \textbf{Evaluation Metric} & \textbf{Result (262,144 stratified val tokens)} \\
     \midrule
-    Final checkpoint & \texttt{v1/ckpt\_step\_39999.pt} & \texttt{v1/ckpt\_step\_2729.pt} & \texttt{v2/ckpt\_step\_44999.pt} \\
-    Training hardware & A100-SXM4-40GB & A100-SXM4-40GB & A100-SXM4-40GB \\
-    Val CE loss (nats) & 3.0304 & 1.9172 (best 1.9168) & \textbf{2.6944 $\pm$ 0.0397} \\
-    Val Perplexity (PPL) & 20.71 & 6.80 & \textbf{14.80} ($-28.5\%$ vs.\ v1) \\
-    Top-1 / Top-5 Accuracy & --- & --- & \textbf{45.37\% / 68.25\%} \\
-    MoE Aux Loss ($\alpha_{\text{aux}} \mathcal{L}_{\text{aux}}$) & --- & --- & 0.0105 (raw $\approx 1.05$) \\
-    Expert Load (min / max / std) & --- & --- & 4.20\% / 22.73\% / 2.77\% \\
-    Eval throughput (M3 MPS fp16) & --- & --- & 5,485 tok/s (262k tok in 47.8s) \\
+    Validation Cross-Entropy Loss & \textbf{2.6944 $\pm$ 0.0397 nats} \\
+    Validation Perplexity (PPL)   & \textbf{14.80} \\
+    Next-Token Accuracy (Top-1 / Top-5) & \textbf{45.37\% / 68.25\%} \\
+    Positional Loss (pos 0--64 $\to$ pos 1,984--2,048) & 3.3226 $\to$ 2.6530 ($-0.6696$ nats) \\
+    Total Loss (CE + $\alpha_{\text{aux}}\mathcal{L}_{\text{aux}}$) & 2.7050 (aux contrib: 0.0105, raw $\approx 1.05$) \\
+    Expert Dispatch Load (mean range / layer std) & 11.44\%--13.95\% / 2.77\% (global min 4.20\%, max 22.73\%) \\
+    Local Eval Throughput (MacBook Air M3 MPS \texttt{fp16}) & 5,484.8 tokens/s (47.79s) \\
     \bottomrule
   \end{tabular}
 \end{table}
 
-\section{Post-Training (SFT) Pipeline and Inference Upgrades}
-\label{sec:sft}
-
-\paragraph{v1 Phase 1 SFT Baseline.}
-Our SFT stack (\texttt{llm/data/sft\_data.py}, \texttt{sft\_dataset.py}, \texttt{scripts/train\_sft.py}, \texttt{notebooks/colab\_sft.ipynb}) processes 45,000 filtered 100\% French conversations from \texttt{angeluriot/french\_instruct} (43,650 train / 1,350 validation) using zero-vocabulary-expansion plain-text templating (\texttt{\#\#\# Utilisateur :} / \texttt{\#\#\# Assistant :} + \texttt{<|endoftext|>}), multi-turn assistant-only loss masking (\texttt{-100}), dynamic 64-aligned right-padding, and \texttt{torch.compile(dynamic=True)}. Fine-tuning the v1 110.3M checkpoint for 2 epochs (2,730 steps, 9.58~minutes on A100-40GB at 164,170~tokens/s) reduced masked validation loss from \textbf{2.3148} (PPL~10.12) to \textbf{1.9168} best / \textbf{1.9172} final (PPL~\textbf{6.80}, $-32.8\%$) without overfitting (Figure~\ref{fig:curves}b). The SFT notebook and pipeline are already compatible with the v2 MoE checkpoint (which automatically restores \texttt{model\_config} from the checkpoint payload).
-
-\paragraph{Inference Decoding Controls.}
-In commits \texttt{7ed95d7} and \texttt{1420339}, we extended \texttt{GPT.generate()} and \texttt{scripts/generate.py} with: (i)~nucleus (\texttt{--top-p}, default $0.9$) sampling alongside \texttt{--top-k} and temperature scaling, (ii)~multiplicative \texttt{--repetition-penalty} (default $1.15$) applied to previously generated tokens, (iii)~a \texttt{--chat} flag that wraps user prompts in the SFT dialogue template, and (iv)~default checkpoint/tokenizer paths pointing directly to \texttt{checkpoints/v2} and \texttt{data/processed/v2/tokenizer.json}.
-
-\section{Engineering Evolution and Software Verification}
+\section{Inference, System Pipeline, and Verification}
 \label{sec:engineering}
 
-Table~\ref{tab:commits} summarizes all 13 commits on \texttt{gauthierstrich/large\_language\_model} (\texttt{main}). Code quality is enforced via \texttt{ruff} (80-character lines, Google docstrings, strict import ordering) and a \textbf{54-test \texttt{pytest} suite} covering \texttt{RMSNorm}, RoPE frequency/rotation equivariance, GQA/MHA causal attention invariance, SwiGLU MLPs, Top-K MoE routing and load-balancing gradients (\texttt{tests/models/test\_moe.py}), weight tying, LR schedules, atomic checkpointing, BPE/memmap splitting, and SFT multi-turn loss masking.
+\paragraph{Autoregressive Inference.}
+\texttt{GPT.generate()} and \texttt{scripts/generate.py} default to \texttt{checkpoints/v2} and \texttt{data/processed/v2/tokenizer.json}, supporting sliding-window decoding up to $T_{\max} = 2{,}048$ with greedy decoding ($\tau = 0$), temperature scaling, top-$k$ filtering, nucleus (\texttt{--top-p}, default $0.9$) sampling, multiplicative \texttt{--repetition-penalty} (default $1.15$), early stopping on \texttt{<|endoftext|>}, and an optional \texttt{--chat} template flag for future SFT checkpoints.
 
-\begin{table}[t]
-  \caption{Complete 13-commit engineering progression on \texttt{gauthierstrich/large\_language\_model} (\texttt{main}).}
-  \label{tab:commits}
-  \centering
-  \scriptsize
-  \begin{tabular}{cl>{\raggedright\arraybackslash}p{10.5cm}}
-    \toprule
-    \textbf{\#} & \textbf{Commit} & \textbf{Engineering Milestone \& Systems Resolution} \\
-    \midrule
-    1--7 & \texttt{f84f81e}--\texttt{95746fd} & Initial dense GPT architecture, \texttt{TokenMemmapDataset}, \texttt{gpt2} (110M) preset, \texttt{torch.compile}, fused AdamW, Arrow overflow fix, Rust \texttt{encode\_batch}, atomic Drive checkpoints, and zero-JSONL resumable FineWeb-2 streaming. \\
-    8--10 & \texttt{0e4e550}--\texttt{76388b3} & Complete SFT post-training stack (\texttt{sft\_data.py}, \texttt{sft\_dataset.py}, \texttt{train\_sft.py}, \texttt{colab\_sft.ipynb}), \texttt{torch.compile(dynamic=True)}, \texttt{angeluriot/french\_instruct} multi-schema support, and live ETA. \\
-    11 & \texttt{7ed95d7} & Added nucleus (\texttt{top\_p}) sampling, \texttt{repetition\_penalty}, \texttt{--chat} mode, and technical report v2. \\
-    12 & \texttt{f198abf} & Major v2 architecture overhaul: implemented \textbf{RoPE} (\texttt{rope.py}), \textbf{GQA} (\texttt{attention.py}), \textbf{SwiGLU} (\texttt{mlp.py}), \textbf{Sparse Top-K MoE} with Switch aux + ST-MoE $z$-loss (\texttt{moe.py}), \texttt{moe-small}/\texttt{moe} presets, Wikipedia FR + FineWeb-2 FR streaming, and \texttt{test\_moe.py}; removed legacy extraction scripts. \\
-    13 & \texttt{1420339} & Updated \texttt{colab\_pretrain.ipynb}, \texttt{colab\_sft.ipynb}, and \texttt{scripts/generate.py} for v2 MoE (383M/128M, $T_{\max}=2048$); removed outdated docs. \\
-    \bottomrule
-  \end{tabular}
-\end{table}
+\paragraph{Autonomous Cloud Workflow and Testing.}
+End-to-end execution is orchestrated via three turnkey Google Colab notebooks: \texttt{notebooks/colab\_pretrain.ipynb} (resumable data preparation + A100 pre-training), \texttt{notebooks/colab\_eval.ipynb} (full-dataset validation and error analysis on T4/L4), and \texttt{notebooks/colab\_sft.ipynb} (prepared for Phase~1 SFT). Code quality is enforced via \texttt{ruff} (80-character lines, Google docstrings, strict import ordering) and a \textbf{54-test \texttt{pytest} suite} covering \texttt{RMSNorm}, RoPE frequency and rotation properties, GQA/MHA causal attention invariance, SwiGLU MLPs, Top-$K$ MoE routing and load-balancing gradients (\texttt{tests/models/test\_moe.py}), weight tying, LR schedules, atomic checkpointing, BPE/memmap splitting, and SFT multi-turn loss masking.
 
-\section{Limitations, Roadmap, and Conclusion}
+\section{Roadmap (Post-Training) and Conclusion}
 \label{sec:conclusion}
 
-All three architectural goals from our previous roadmap---RoPE, SwiGLU, and Sparse MoE (plus 3:1 GQA)---are now implemented, unit-tested, and validated at 5.90B-token scale on a single NVIDIA A100-SXM4-40GB GPU. Three clear next steps remain for Version~4:
+With Phase~0 pre-training of the 383.3M Sparse MoE backbone complete, post-training has \textbf{not yet been executed} on this model. Three milestones define the next phase of the project:
 \begin{enumerate}
-  \item \textbf{v2 MoE Supervised Fine-Tuning:} Fine-tune \texttt{checkpoints/v2/ckpt\_step\_44999.pt} on \texttt{angeluriot/french\_instruct} (leveraging the doubled $T_{\max} = 2{,}048$ context window to retain longer multi-turn dialogues) and compare against the v1 SFT baseline (PPL~6.80).
-  \item \textbf{Full-Corpus Validation \& Standardized French Benchmarks:} Execute full-pass evaluation over all 64.79M validation tokens via \texttt{notebooks/colab\_eval.ipynb} (T4/L4) alongside zero-/few-shot French benchmarks (French ARC, HellaSwag, MMLU).
-  \item \textbf{Post-Training Phase 2 (Preference Alignment):} Apply Direct Preference Optimization (DPO)~\cite{rafailov2023dpo} or Group Relative Policy Optimization (GRPO)~\cite{shao2024grpo} on French preference pairs.
+  \item \textbf{Phase 1 --- Supervised Fine-Tuning (SFT) on the 383M MoE Backbone:} Fine-tune \texttt{ckpt\_step\_44999.pt} using our existing SFT stack (\texttt{llm/data/sft\_data.py}, \texttt{sft\_dataset.py}, \texttt{scripts/train\_sft.py}, \texttt{notebooks/colab\_sft.ipynb}) on \texttt{angeluriot/french\_instruct} with zero vocabulary expansion, multi-turn assistant-only loss masking (\texttt{-100}), dynamic 64-aligned right-padding, and full 2,048-token context support.
+  \item \textbf{Phase 2 --- Preference Alignment:} Apply Direct Preference Optimization (DPO)~\cite{rafailov2023dpo} or Group Relative Policy Optimization (GRPO)~\cite{shao2024grpo} on French preference pairs.
+  \item \textbf{Full-Corpus \& Downstream French Benchmarks:} Run full-pass validation via \texttt{notebooks/colab\_eval.ipynb} alongside standardized French benchmarks (French ARC, HellaSwag, MMLU).
 \end{enumerate}
 
-In summary, transitioning from a 110.3M dense GPT-2 core to a 383.3M (128.5M active) Sparse MoE Transformer with RoPE, 3:1 GQA, and SwiGLU---trained on 5.90B blended Wikipedia FR + FineWeb-2 FR tokens on a single A100-40GB GPU---reduces validation perplexity by \textbf{28.5\%} (20.71 $\to$ \textbf{14.80}) while doubling context length and maintaining healthy, collapse-free expert routing.
+In summary, we designed, verified, and pre-trained from scratch a 383.3M-parameter (128.5M active) Sparse MoE French decoder-only Transformer with RoPE, 3:1 GQA, and SwiGLU over 5.90B blended Wikipedia FR + FineWeb-2 FR tokens on a single NVIDIA A100-SXM4-40GB GPU, achieving a validation perplexity of \textbf{14.80}, strong 2,048-token context utilization, and collapse-free expert routing.
 
 \section*{References}
 \medskip
@@ -392,9 +377,6 @@ Xiong, R., Yang, Y., He, D., Zheng, K., Zheng, S., Xing, C., Zhang, H., Lan, Y.,
 
 \bibitem{dao2022flashattention}
 Dao, T., Fu, D.~Y., Ermon, S., Rudra, A., \& R{\'e}, C.\ (2022) FlashAttention: Fast and memory-efficient exact attention with IO-awareness. In {\it NeurIPS 35}.
-
-\bibitem{hendrycks2016gelu}
-Hendrycks, D.\ \& Gimpel, K.\ (2016) Gaussian error linear units (GELUs). {\it arXiv:1606.08415}.
 
 \bibitem{shazeer2020glu}
 Shazeer, N.\ (2020) GLU variants improve Transformer. {\it arXiv:2002.05202}.
@@ -419,12 +401,6 @@ Sennrich, R., Haddow, B., \& Birch, A.\ (2016) Neural machine translation of rar
 
 \bibitem{loshchilov2019adamw}
 Loshchilov, I.\ \& Hutter, F.\ (2019) Decoupled weight decay regularization. In {\it ICLR}.
-
-\bibitem{chowdhery2022palm}
-Chowdhery, A., et al.\ (2022) PaLM: Scaling language modeling with pathways. {\it JMLR}, 24(240):1--113.
-
-\bibitem{ouyang2022instructgpt}
-Ouyang, L., et al.\ (2022) Training language models to follow instructions with human feedback. In {\it NeurIPS 35}.
 
 \bibitem{penedo2024fineweb}
 Penedo, G., et al.\ (2024) The FineWeb datasets: Decanting the web for the finest text data at scale. In {\it NeurIPS 37}.

@@ -106,6 +106,45 @@ class GPTTest(unittest.TestCase):
         generated = moe_model.generate(prompt, max_new_tokens=5, temperature=0.0)
         self.assertEqual(generated.shape, (1, 9))
 
+    def test_chunked_cross_entropy_matches_standard(self) -> None:
+        self.model.eval()
+        idx = torch.randint(0, self.config.vocab_size, (2, 10))
+        targets = torch.randint(0, self.config.vocab_size, (2, 10))
+
+        with torch.no_grad():
+            logits, full_loss = self.model(idx, targets, return_logits=True)
+            none_logits, chunked_loss = self.model(
+                idx, targets, return_logits=False, cross_entropy_chunk_size=7
+            )
+
+        self.assertIsNotNone(logits)
+        self.assertIsNone(none_logits)
+        torch.testing.assert_close(chunked_loss, full_loss)
+
+    def test_gradient_checkpointing_backward(self) -> None:
+        cfg = GPTConfig(
+            vocab_size=64,
+            context_length=16,
+            d_model=32,
+            n_layers=2,
+            n_heads=4,
+            n_kv_heads=2,
+            d_ff=64,
+            n_experts=4,
+            top_k=2,
+            dropout=0.0,
+        )
+        model = GPT(cfg)
+        model.gradient_checkpointing = True
+        idx = torch.randint(0, cfg.vocab_size, (2, 8))
+        targets = torch.randint(0, cfg.vocab_size, (2, 8))
+
+        _, loss = model(idx, targets, return_logits=False, cross_entropy_chunk_size=8)
+        self.assertIsNotNone(loss)
+        loss.backward()
+        self.assertIsNotNone(model.token_emb.weight.grad)
+        self.assertTrue(torch.isfinite(model.token_emb.weight.grad).all())
+
 
 if __name__ == "__main__":
     unittest.main()
